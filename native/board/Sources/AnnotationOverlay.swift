@@ -38,10 +38,10 @@ enum AnnotationOverlay {
       blue: CGFloat(hex & 255) / 255, alpha: alpha)
   }
   static func ink(
-    _ live: InkToolState, ghosts: InkToolState?, in c: CGContext, geometry g: BoardGeometry,
+    _ live: InkToolState, ghosts: InkToolState?, in c: CGContext?, geometry g: BoardGeometry,
     group: Int?, board: NativeBoardSnapshot?, alpha: CGFloat,
     visual: NativeBoardAppearance, candidateFontFactor: CGFloat, include: (InkStroke.Kind) -> Bool,
-    visible: (InkStroke) -> Bool
+    visible: (InkStroke) -> Bool, capture: ((CGPath, CGColor) -> Void)? = nil
   ) {
     let sources =
       live.strokes.filter { include($0.kind) }.map { Source(mark: $0, ghost: false) }
@@ -65,17 +65,33 @@ enum AnnotationOverlay {
       }
       return p
     }
-    func stroke(_ line: CGPath, _ width: CGFloat, _ color: CGColor) {
-      c.setStrokeColor(color)
-      c.setLineWidth(width)
-      c.addPath(line)
-      c.strokePath()
+    var cap: CGLineCap = .round
+    func lineCap(_ value: CGLineCap) {
+      cap = value
+      c?.setLineCap(value)
     }
-    c.saveGState()
-    defer { c.restoreGState() }
-    c.setLineCap(.round)
-    c.setLineJoin(.round)
-    c.setLineDash(phase: 0, lengths: [])
+    func stroke(_ line: CGPath, _ width: CGFloat, _ color: CGColor) {
+      if let capture {
+        capture(line.copy(strokingWithWidth: width, lineCap: cap, lineJoin: .round, miterLimit: 10), color)
+      } else {
+        c?.setStrokeColor(color)
+        c?.setLineWidth(width)
+        c?.addPath(line)
+        c?.strokePath()
+      }
+    }
+    func fill(_ rect: CGRect, _ color: CGColor) {
+      if let capture { capture(CGPath(ellipseIn: rect, transform: nil), color) }
+      else {
+        c?.setFillColor(color)
+        c?.fillEllipse(in: rect)
+      }
+    }
+    c?.saveGState()
+    defer { c?.restoreGState() }
+    lineCap(.round)
+    c?.setLineJoin(.round)
+    c?.setLineDash(phase: 0, lengths: [])
     let projection = CGAffineTransform(a: g.grid.width, b: 0, c: 0, d: g.grid.height, tx: g.grid.minX, ty: g.grid.minY)
     var painted = Set<InkGlyph>()
     for source in sources {
@@ -142,7 +158,7 @@ enum AnnotationOverlay {
         let lo = CGFloat(i) / CGFloat(parts.count)
         let hi = CGFloat(i + 1) / CGFloat(parts.count)
         if glyph.cross {
-          c.setLineCap(.butt)
+          lineCap(.butt)
           for diagonal in segments {
             guard let a = diagonal.first, let b = diagonal.last else { continue }
             func pos(_ t: CGFloat) -> CGPoint {
@@ -151,38 +167,68 @@ enum AnnotationOverlay {
             stroke(path([[pos(lo), pos(hi)]]), width, color)
             for end in [lo, hi] where end == 0 || end == 1 {
               let q = pos(end)
-              c.setFillColor(color)
-              c.fillEllipse(
-                in: CGRect(x: q.x - width / 2, y: q.y - width / 2, width: width, height: width))
+              fill(CGRect(x: q.x - width / 2, y: q.y - width / 2, width: width, height: width), color)
             }
           }
-          c.setLineCap(.round)
+          lineCap(.round)
         } else {
           let r = g.candidateInkBounds(glyph.cell, digit: glyph.digit)
           let arc = CGMutablePath()
           arc.addArc(
             center: CGPoint(x: r.midX, y: r.midY), radius: r.width / 2, startAngle: lo * 2 * .pi,
             endAngle: hi * 2 * .pi, clockwise: false)
-          c.setLineCap(.butt)
+          lineCap(.butt)
           stroke(arc, width, color)
-          c.setLineCap(.round)
+          lineCap(.round)
         }
       }
     }
   }
 
+  struct ChainPreviewCue {
+    let node: ChainToolNode
+    let enabled: Bool
+    let weak: Bool
+
+    var color: Int { enabled ? (weak ? 0xB77923 : 0x008455) : 0xB8676E }
+  }
+
+  static func chainPreviewCues(state: ChainToolState, relations: [ChainToolNode: Int],
+                               onlySingles: Bool) -> [ChainPreviewCue] {
+    let selectable = state.selectablePreviewNodes(in: relations, singlesOnly: onlySingles)
+    return relations.sorted { $0.key.atoms.lexicographicallyPrecedes($1.key.atoms) }.compactMap { node, relation in
+      guard !onlySingles || node.atoms.count == 1 else { return nil }
+      let enabled = node.atoms.contains { selectable[$0]?.contains(node) == true }
+      guard enabled || !node.atoms.contains(where: { selectable[$0]?.isEmpty == false }) else { return nil }
+      return ChainPreviewCue(node: node, enabled: enabled, weak: relation == 1 || (relation == 2 && !state.nextStrong))
+    }
+  }
+
+  static func chainPreviewBands(_ cues: [ChainPreviewCue], in c: CGContext, geometry g: BoardGeometry) {
+    c.saveGState()
+    defer { c.restoreGState() }
+    for cue in cues where cue.node.atoms.count > 1 {
+      c.setFillColor(rgba(cue.color, cue.enabled ? 0.16 : 0.08))
+      c.addPath(cue.node.groupBands(in: g))
+      c.fillPath()
+    }
+  }
+
   static func chainCues(
     in c: CGContext, geometry g: BoardGeometry, state: ChainToolState, board: NativeBoardSnapshot,
-    relations: [ChainToolNode: Int], endpoint: Int?, onlySingles: Bool, showEnds: Bool = true,
-    visual: NativeBoardAppearance = .init()
+    previews: [ChainPreviewCue], endpoint: Int?, showEnds: Bool = true,
+    rings: [Int: CGRect] = [:], visual: NativeBoardAppearance = .init(), inkTargets: Set<[Int]> = []
   ) {
     c.saveGState()
     defer { c.restoreGState() }
     c.setLineCap(.round)
     c.setLineJoin(.round)
     let unit = g.unit
+    func outerRing(_ atom: Int) -> CGRect {
+      rings[atom]?.insetBy(dx: -unit * 0.022, dy: -unit * 0.022) ?? g.candidateChainRing(atom, scale: 1.08)
+    }
     func emphasized(_ atom: Int, color: Int, width: CGFloat) {
-      let ring = g.candidateChainRing(atom, scale: 1.08)
+      let ring = outerRing(atom)
       c.setStrokeColor(visual.color("defaultCellColor"))
       c.setLineWidth(width + max(0.6, unit * 0.012))
       c.strokeEllipse(in: ring)
@@ -190,31 +236,29 @@ enum AnnotationOverlay {
       c.setLineWidth(width)
       c.strokeEllipse(in: ring)
     }
-    let grouped = Set(relations.keys.filter { $0.atoms.count > 1 }.flatMap(\.atoms))
-    for (node, relation) in relations.sorted(by: {
-      $0.key.atoms.lexicographicallyPrecedes($1.key.atoms)
-    }) {
-      if onlySingles && node.atoms.count > 1
-        || !onlySingles && node.atoms.count == 1 && grouped.contains(node.atoms[0])
-      {
-        continue
-      }
-      let enabled = relation == 2 || relation == (state.nextStrong ? 3 : 1)
-      let weak = relation == 1 || (relation == 2 && !state.nextStrong)
-      let color = enabled ? (weak ? 0xB77923 : 0x008455) : 0xB8676E
-      c.setStrokeColor(rgba(color))
-      c.setLineWidth(max(0.9, unit * (enabled ? 0.023 : 0.018)))
+    for cue in previews {
+      let node = cue.node
+      c.setStrokeColor(rgba(cue.color))
+      c.setLineWidth(max(0.9, unit * (cue.enabled ? 0.023 : 0.018)))
       let step = max(1.4, unit * 0.026)
       let gap = max(2.6, unit * 0.06)
-      c.setLineDash(phase: 0, lengths: enabled ? (weak ? [step, gap] : []) : [step * 1.5, step, step * 0.5, step])
-      if node.atoms.count > 1 {
-        c.setFillColor(rgba(color, enabled ? 0.16 : 0.08))
-        c.addPath(node.groupBands(in: g))
-        c.fillPath()
-      }
+      c.setLineDash(phase: 0, lengths: cue.enabled ? (cue.weak ? [step, gap] : []) : [step * 1.5, step, step * 0.5, step])
       for a in node.atoms {
-        c.addEllipse(in: g.candidateChainRing(a, scale: 1.08))
+        c.addEllipse(in: outerRing(a))
         c.strokePath()
+      }
+      if cue.enabled, inkTargets.contains(node.atoms), let first = node.atoms.first {
+        let ring = outerRing(first)
+        let center = CGPoint(x: ring.maxX + unit * 0.022, y: ring.minY)
+        let size = max(2.2, unit * 0.042)
+        c.setLineDash(phase: 0, lengths: [])
+        c.setFillColor(rgba(0x8556C5))
+        c.move(to: CGPoint(x: center.x, y: center.y - size))
+        c.addLine(to: CGPoint(x: center.x + size, y: center.y))
+        c.addLine(to: CGPoint(x: center.x, y: center.y + size))
+        c.addLine(to: CGPoint(x: center.x - size, y: center.y))
+        c.closePath()
+        c.fillPath()
       }
     }
     c.setLineDash(phase: 0, lengths: [])

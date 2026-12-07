@@ -28,16 +28,20 @@ struct NativeGeneratorSettingsPage: View {
             GroupBox(label: Text("新题").font(.headline)) {
                 VStack(alignment: .leading, spacing: 10) {
                     SettingsColumns {
-                        Picker("模式", selection: $preferences.mode) {
-                            Text("普通").tag("PLAYING")
-                            Text("学习").tag("LEARNING")
-                            Text("练习").tag("PRACTISING")
-                        }.accessibilityIdentifier("settings-game-mode")
-                        Picker("难度", selection: $preferences.difficulty) {
-                            ForEach(1...5, id: \.self) { level in
-                                Text(LocalizedStringKey(NativeBoardAppearance.levelNames[level])).tag(level)
-                                    .disabled(level < config.requestedLevel(1, mode: preferences.mode, training: preferences.training))
-                            }
+                        ExplainedSetting("模式", "普通从题面开始。学习从第一个训练技巧之前开始。练习从题面开始，并要求用到训练技巧。") {
+                            Picker("模式", selection: $preferences.mode) {
+                                Text("普通").tag("PLAYING")
+                                Text("学习").tag("LEARNING")
+                                Text("练习").tag("PRACTISING")
+                            }.labelsHidden().accessibilityIdentifier("settings-game-mode")
+                        }
+                        ExplainedSetting("难度", "选择新题的目标难度。训练技巧可能限制可选档位，学习模式的实际难度由题目决定。") {
+                            Picker("难度", selection: $preferences.difficulty) {
+                                ForEach(1...5, id: \.self) { level in
+                                    Text(LocalizedStringKey(NativeBoardAppearance.levelNames[level])).tag(level)
+                                        .disabled(level < config.requestedLevel(1, mode: preferences.mode, training: preferences.training))
+                                }
+                            }.labelsHidden()
                         }
                     }
                     if preferences.mode != "PLAYING" {
@@ -54,12 +58,14 @@ struct NativeGeneratorSettingsPage: View {
             GroupBox(label: Text("给定数图案").font(.headline)) {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Picker("当前图案", selection: Binding(get: { library.selection }, set: { index in edit { $0.selection = index } })) {
-                            Text("随机布局").tag(-1)
-                            ForEach(library.patterns.indices, id: \.self) { i in
-                                Text(library.patterns[i].name).tag(i)
-                            }
-                        }.accessibilityIdentifier("settings-pattern-picker")
+                        ExplainedSetting("当前图案", "随机布局由生成器安排给定数位置。选中通过检查的图案后，新题使用该图案。") {
+                            Picker("当前图案", selection: Binding(get: { library.selection }, set: { index in edit { $0.selection = index } })) {
+                                Text("随机布局").tag(-1)
+                                ForEach(library.patterns.indices, id: \.self) { i in
+                                    Text(library.patterns[i].name).tag(i)
+                                }
+                            }.labelsHidden().accessibilityIdentifier("settings-pattern-picker")
+                        }
                         Button("新建") {
                             edit {
                                 $0.patterns.append(NativeCluePattern(name: "图案 \($0.patterns.count + 1)"))
@@ -68,13 +74,18 @@ struct NativeGeneratorSettingsPage: View {
                         }.accessibilityIdentifier("settings-pattern-new")
                     }
                     if let pattern = selected {
-                        TextField("图案名称", text: Binding(get: { selected?.name ?? "" }, set: { name in
-                            edit { if $0.patterns.indices.contains($0.selection) { $0.patterns[$0.selection].name = name } }
-                        }))
+                        ExplainedSetting("图案名称", "用于在图案库中辨认这个布局，名称不影响出题结果。") {
+                            TextField("图案名称", text: Binding(get: { selected?.name ?? "" }, set: { name in
+                                edit { if $0.patterns.indices.contains($0.selection) { $0.patterns[$0.selection].name = name } }
+                            }))
+                        }
                         HStack(alignment: .top, spacing: 14) {
                             patternGrid(pattern)
                             VStack(alignment: .leading, spacing: 8) {
-                                Text("\(pattern.givens) 个给定数").font(.headline)
+                                HStack(spacing: 4) {
+                                    Text("\(pattern.givens) 个给定数").font(.headline)
+                                    SettingsInfo("给定数位置", "点格子切换它是否预填数字。改过图案后，需要重新检查才能用于出题。")
+                                }
                                 Label(pattern.valid ? "可用于出题" : "尚未通过检查",
                                       systemImage: pattern.valid ? "checkmark.circle" : "circle.dashed")
                                     .font(.caption).fixedSize(horizontal: false, vertical: true)

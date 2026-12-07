@@ -26,7 +26,8 @@ extension NativeLogicalStep {
         }
         func labels(_ refs: [Ref]) -> String { refs.map(\.label).joined(separator: "、") }
         func stageWithDefinition(_ title: String, _ text: String, term: String, explanation: String,
-                                 references: [Ref], notation: String = "") -> Stage {
+                                 references: [Ref], notation: String = "", relations: [NativeProofRelation] = [],
+                                 context: [NativeProofRelation] = []) -> Stage {
             let prefix = text + "\n\n"
             let definition = term + "：" + explanation
             let body = prefix + definition
@@ -34,7 +35,8 @@ extension NativeLogicalStep {
             let textRange = NSRange(location: prefix.utf16.count, length: definition.utf16.count)
             let sectionRange = NSRange(location: start, length: NSMaxRange(textRange) - start)
             return Stage(title: title, text: body + notation, references: references,
-                         definition: .init(term: term, textRange: textRange, sectionRange: sectionRange))
+                         definition: .init(term: term, textRange: textRange, sectionRange: sectionRange),
+                         relations: relations, context: context)
         }
         let cuts = deletes.map { Ref.cell($0.cell, digits: NativeBoardSnapshot.bit($0.digit), removal: true) }
         let targets = zip(cuts, deletes).map { "\($0.0.label) 的候选数字 \($0.1.digit)" }.joined(separator: "，")
@@ -107,6 +109,8 @@ extension NativeLogicalStep {
         let explain = "如果 \(places[0].label) 和 \(places[3].label) 都不取 \(digit)，两个连接点就必须同时为 \(digit)，产生冲突。两端至少一格为 \(digit)，同时看见两端的格可排除这个候选。"
         let links = places + [first, second, middle]
         let digitRef = Ref(label: "候选数字 \(digit)", cells: board.candidates.indices.filter { board.candidates[$0] & bit != 0 }, digits: bit)
+        let nodes = path.map { NativeProofNode([$0 * 10 + Int(digit)]) }
+        let relations = (0..<3).map { NativeProofRelation(from: nodes[$0], to: nodes[$0 + 1], strong: $0 != 1) }
         let notation = kite
             ? "\(digit) 位于 \(places[0].label)、\(places[3].label)（连接于 \(places[1].label)、\(places[2].label)）"
             : "\(places[0].label) =\(digit)= \(places[1].label) -\(digit)- \(places[2].label) =\(digit)= \(places[3].label)"
@@ -115,10 +119,15 @@ extension NativeLogicalStep {
         return [
             opening(kite ? middle : region(firstHouse)),
             Stage(title: "观察数字", text: "观察\(digitRef.label)。", references: [digitRef]),
-            stageWithDefinition(kite ? "第一组位置" : "第一条关系", firstPair, term: "共轭对", explanation: definition, references: links),
-            stageWithDefinition(kite ? "两组关系" : "第二条关系", detail, term: "共轭对", explanation: definition, references: links),
+            stageWithDefinition(kite ? "第一组位置" : "第一条关系", firstPair + "\n" + relations[0].text,
+                                term: "共轭对", explanation: definition, references: links + nodes.prefix(2).map(\.reference),
+                                relations: [relations[0]]),
+            stageWithDefinition(kite ? "两组关系" : "第二条关系", detail + "\n" + relations.dropFirst().map(\.text).joined(separator: "\n"),
+                                term: "共轭对", explanation: definition, references: links + nodes.map(\.reference),
+                                relations: Array(relations.dropFirst()), context: [relations[0]]),
             stageWithDefinition("完整理由与结果", firstPair + secondPair + bridge + explain + cutText,
-                                term: "共轭对", explanation: definition, references: links + cuts + cuts, notation: "\n\n" + notation + notationEnd)
+                                term: "共轭对", explanation: definition, references: links + cuts + cuts + nodes.map(\.reference),
+                                notation: "\n\n" + notation + notationEnd, relations: relations)
         ]
     }
 }

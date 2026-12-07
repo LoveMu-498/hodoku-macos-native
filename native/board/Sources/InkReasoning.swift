@@ -8,10 +8,12 @@ struct InkPreviewProjection: Equatable {
     var conflicts = Set<Int>()
     var peers = Set<Int>()
     var protected = Set<Int>()
+    var alternativeStarts = Set<Int>()
 }
 
 enum InkReasoning {
     private static let houses = (0..<27).map { NativeHintReference.house($0).cells }
+    private static let housesByCell = (0..<81).map { cell in houses.indices.filter { houses[$0].contains(cell) } }
 
     private static func atom(_ s: InkStroke) -> Int? {
         guard s.kind == .circle || s.kind == .cross, let cell = s.cell, let digit = s.digit,
@@ -30,7 +32,9 @@ enum InkReasoning {
     }
 
     private static func sources(of stroke: InkStroke, in state: InkToolState) -> Set<Int> {
-        Set(state.strokes.filter { $0.cell == stroke.cell && $0.digit == stroke.digit && $0.kind == stroke.kind }.map(\.group))
+        Set(state.strokes.filter {
+            $0.hypothesisDerived != true && $0.cell == stroke.cell && $0.digit == stroke.digit && $0.kind == stroke.kind
+        }.map(\.group))
     }
 
     static func reconcile(_ state: inout InkToolState) {
@@ -66,7 +70,9 @@ enum InkReasoning {
         guard let a = atom(stroke), present(a, on: board), (0..<6).contains(stroke.group) else { return false }
         let group = stroke.group
         func samePosition(_ s: InkStroke) -> Bool { s.group == group && atom(s) == a }
-        let matching = state.strokes.indices.filter { samePosition(state.strokes[$0]) && state.strokes[$0].kind == stroke.kind }
+        let matching = state.strokes.indices.filter {
+            samePosition(state.strokes[$0]) && state.strokes[$0].kind == stroke.kind && state.strokes[$0].hypothesisDerived != true
+        }
         let oppositeStart = state.strokes.contains { $0.group == group && $0.start && $0.kind != stroke.kind &&
             !(enteringStart && matching.isEmpty && samePosition($0)) }
         if enteringStart, let index = matching.last {
@@ -108,7 +114,7 @@ enum InkReasoning {
               derived(state, group: group, board: board, unique: unique) == nil else { return false }
         let local = state.strokes.indices.reversed().filter {
             let s = state.strokes[$0]
-            return s.cell == cell && s.digit == digit && (kind == nil || s.kind == kind)
+            return s.hypothesisDerived != true && s.cell == cell && s.digit == digit && (kind == nil || s.kind == kind)
         }
         guard let index = local.first(where: { state.strokes[$0].group == group }) ??
                 local.first(where: { sources(of: state.strokes[$0], in: state).count > 1 }) else { return false }
@@ -192,13 +198,15 @@ enum InkReasoning {
             func testFalse(_ candidates: [Int]) {
                 if !candidates.isEmpty && candidates.allSatisfy(result.crosses.contains) { result.witnesses.formUnion(candidates) }
             }
-            for c in 0..<81 where board.values[c] == 0 {
+            for c in Set(result.crosses.map { $0 / 10 }) {
                 testFalse((1...9).map { c * 10 + $0 }.filter { present($0, on: board) })
             }
-            for house in houses {
-                for d in 1...9 where !house.contains(where: { board.values[$0] == UInt8(d) }) {
-                    testFalse(house.map { $0 * 10 + d }.filter { present($0, on: board) })
-                }
+            // A cell or a house-digit can be exhausted only if this branch crossed one of its candidates.
+            let affected = Set(result.crosses.flatMap { a in housesByCell[a / 10].map { $0 * 10 + a % 10 } })
+            for entry in affected {
+                let house = houses[entry / 10], digit = entry % 10
+                guard !house.contains(where: { board.values[$0] == UInt8(digit) }) else { continue }
+                testFalse(house.map { $0 * 10 + digit }.filter { present($0, on: board) })
             }
             if orGroup && result.starts.isSubset(of: result.crosses) { result.witnesses.formUnion(result.starts) }
         }
@@ -206,6 +214,7 @@ enum InkReasoning {
     }
 
     private struct Conclusions {
+        var consensus: [HypothesisFact: Set<Int>] = [:]
         var fills = Set<Int>()
         var removals = Set<Int>()
         var adopt = Set<Int>()
@@ -245,10 +254,10 @@ enum InkReasoning {
     }
 
     private static func derived(_ state: InkToolState, group: Int, board: NativeBoardSnapshot, unique: Bool,
-                                includingConsensus: Bool = false) -> Conclusions? {
+                                includingConsensus: Bool = false, using currentBranch: Branch? = nil) -> Conclusions? {
         let marks = state.strokes.filter { $0.group == group }
         guard marks.contains(where: { $0.start }) else { return nil }
-        let current = branch(marks, board: board, unique: unique)
+        let current = currentBranch ?? branch(marks, board: board, unique: unique)
         if current.refuted {
             var result = Conclusions(witnesses: current.witnesses)
             if current.startKind == .circle { result.removals = current.starts }
@@ -280,6 +289,12 @@ enum InkReasoning {
                 let sharedFills = current.circles.intersection(b.circles)
                 let sharedDeletions = current.crosses.intersection(b.crosses)
                 if !sharedFills.isEmpty || !sharedDeletions.isEmpty { common.origins.formUnion([first, second]) }
+                for atom in sharedFills {
+                    common.consensus[.init(atom: atom, truth: true), default: []].formUnion([group, other])
+                }
+                for atom in sharedDeletions {
+                    common.consensus[.init(atom: atom, truth: false), default: []].formUnion([group, other])
+                }
                 common.fills.formUnion(sharedFills)
                 common.removals.formUnion(sharedDeletions)
             }
@@ -309,27 +324,26 @@ enum InkReasoning {
         view.conflicts = branch.witnesses
         view.protected = branch.witnesses
         if branch.refuted { view.protected.formUnion(branch.starts) }
-        else if let known = derived(state, group: group, board: board, unique: unique, includingConsensus: true) {
+        else if let known = derived(state, group: group, board: board, unique: unique, includingConsensus: true, using: branch) {
             view.protected.formUnion(known.fills)
             view.protected.formUnion(known.removals)
             view.protected.formUnion(known.origins)
         }
         let groupedStart = marks.filter(\.start).count > 1 && marks.filter(\.start).allSatisfy { $0.kind == .circle }
         var sources = [[Int]]()
-        var alternatives = [Int]()
         var circles = [Int: Set<Int>]()
         for s in marks {
             guard let a = atom(s), present(a, on: board, user: true) else { continue }
             if s.kind == .cross {
                 if !view.protected.contains(a) { view.removed.insert(a) }
             } else if s.start && groupedStart {
-                alternatives.append(a)
+                view.alternativeStarts.insert(a)
             } else {
                 circles[a / 10, default: []].insert(a % 10)
                 sources.append([a])
             }
         }
-        if !alternatives.isEmpty { sources.append(alternatives) }
+        if !view.alternativeStarts.isEmpty { sources.append(Array(view.alternativeStarts)) }
         for source in sources {
             let d = source[0] % 10
             guard source.allSatisfy({ $0 % 10 == d }) else { continue }
@@ -375,6 +389,7 @@ enum InkReasoning {
         let board: NativeBoardSnapshot
         let step: NativeHintStep?
         let stage: NativeHintStage?
+        var consensus: [HypothesisFact: Set<Int>] = [:]
     }
 
     static func applying(_ atoms: ChainConclusions, to source: NativeBoardSnapshot) -> NativeBoardSnapshot? {
@@ -391,7 +406,7 @@ enum InkReasoning {
         let manualOutlines = result == nil
         if manualOutlines {
             var manual = Conclusions()
-            for s in state.strokes where s.outlined && (s.group == group || !s.outlineSources.isEmpty) {
+            for s in state.strokes where s.hypothesisDerived != true && s.outlined && (s.group == group || !s.outlineSources.isEmpty) {
                 guard let a = atom(s), present(a, on: board, user: true) else { continue }
                 if s.kind == .cross { manual.removals.insert(a) }
                 else if !(s.start && state.strokes.filter({ $0.group == s.group && $0.start }).count > 1) { manual.fills.insert(a) }
@@ -446,7 +461,7 @@ enum InkReasoning {
         let step = NativeHintStep(technique: .userInk, house: nil, digits: refs.reduce(0) { $0 | $1.digits },
             premises: Set(refs.flatMap(\.cells)).sorted(), placementCell: nil, placementDigit: 0,
             deletions: Array(repeating: 0, count: 81), inkConclusions: atoms)
-        return Proposal(ink: state, board: changed, step: step, stage: stage)
+        return Proposal(ink: state, board: changed, step: step, stage: stage, consensus: confirmed.consensus)
     }
 
     @discardableResult

@@ -97,6 +97,35 @@ struct NativeWorkspacePreferences: Codable, Equatable {
         for entry in history { _ = try NativePuzzleHistoryEntry.parse(entry.encode()) }
     }
 
+    // Allow room for the base64 form of a legacy settings snapshot plus native settings.
+    static let nativeImportByteLimit = 128 * 1024 * 1024
+
+    static func importNative(_ url: URL, byteLimit: Int = nativeImportByteLimit) throws -> Self {
+        let invalid = WorkspaceProblem("设置文件为空、过大或不可读。")
+        guard url.isFileURL, (1...nativeImportByteLimit).contains(byteLimit) else { throw invalid }
+        // Validate the same open file we read, and don't block opening a FIFO.
+        let fd = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY)
+        guard fd >= 0 else { throw invalid }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size > 0, info.st_size <= byteLimit else { throw invalid }
+
+        var bytes = Data()
+        while true {
+            // Read at most one extra byte to detect growth without truncating valid JSON.
+            let count = min(256 * 1024, byteLimit - bytes.count + 1)
+            guard let chunk = try file.read(upToCount: count), !chunk.isEmpty else { break }
+            guard chunk.count <= byteLimit - bytes.count else { throw invalid }
+            bytes.append(chunk)
+        }
+        guard !bytes.isEmpty else { throw invalid }
+        let preferences = try JSONDecoder().decode(Self.self, from: bytes)
+        try preferences.validate()
+        return preferences
+    }
+
     static func importJava(_ url: URL) throws -> Self {
         let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard info.isRegularFile == true, let size = info.fileSize, (1...LegacySettingsFile.maxSize).contains(size) else {

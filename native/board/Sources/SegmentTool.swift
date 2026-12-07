@@ -14,14 +14,187 @@ struct BoxAdditionFeedback {
   }
 }
 
+struct BoxALS {
+  let group: Int
+  let cells: Set<Int>
+  let marks: Set<Int>
+  let digits: [Int: [Int]]
+
+  init?(group: Int, cells members: Set<Int>, marks: Set<Int> = [], board: NativeBoardSnapshot) {
+    let cells = members.filter { board.values[$0] == 0 }
+    guard let first = cells.first,
+          cells.allSatisfy({ board.candidates[$0] != 0 }),
+          cells.allSatisfy({ $0 / 9 == first / 9 }) || cells.allSatisfy({ $0 % 9 == first % 9 })
+            || cells.allSatisfy({ $0 / 27 == first / 27 && ($0 % 9) / 3 == (first % 9) / 3 })
+    else { return nil }
+    var digits: [Int: [Int]] = [:]
+    for cell in cells.sorted() {
+      for digit in 1...9 where board.candidates[cell] & NativeBoardSnapshot.bit(UInt8(digit)) != 0 {
+        digits[digit, default: []].append(cell * 10 + digit)
+      }
+    }
+    guard digits.count == cells.count + 1 else { return nil }
+    self.group = group
+    self.cells = cells
+    self.marks = marks.intersection(digits.keys)
+    self.digits = digits
+  }
+
+  func sees(_ cell: Int, digit: Int) -> Bool {
+    guard let source = digits[digit] else { return false }
+    return source.allSatisfy { atom in
+      let other = atom / 10
+      return cell != other && (cell / 9 == other / 9 || cell % 9 == other % 9
+        || cell / 27 == other / 27 && (cell % 9) / 3 == (other % 9) / 3)
+    }
+  }
+
+  func restricts(_ digit: Int, with other: BoxALS) -> Bool {
+    other.digits[digit]?.allSatisfy { sees($0 / 10, digit: digit) } == true
+  }
+
+  static func confirmedMarks(in groups: [Self]) -> [Int: Set<Int>] {
+    let marked = groups.filter { !$0.marks.isEmpty }
+    var confirmed: [Int: Set<Int>] = [:]
+    for (index, lhs) in marked.enumerated() {
+      for rhs in marked.dropFirst(index + 1) {
+        for digit in lhs.marks.intersection(rhs.marks) where lhs.restricts(digit, with: rhs) {
+          confirmed[lhs.group, default: []].insert(digit)
+          confirmed[rhs.group, default: []].insert(digit)
+        }
+      }
+    }
+    return confirmed
+  }
+}
+
+struct BoxALSPreview {
+  struct Ring: Equatable {
+    var linkedGroups: Set<Int> = []
+    var partialGroups: Set<Int> = []
+  }
+  private(set) var rings: [Int: Ring] = [:]
+
+  init?(boxes: BoxToolState, groups: [BoxALS], activeGroup: Int, board: NativeBoardSnapshot) {
+    let sources = groups.filter { !$0.marks.isEmpty }
+    guard !sources.isEmpty else { return nil }
+    for source in sources {
+      let targets = source.group == activeGroup ? boxes.groups.indices.filter { $0 != activeGroup } : [activeGroup]
+      for digit in source.marks {
+        let bit = NativeBoardSnapshot.bit(UInt8(digit))
+        for target in targets {
+          if let group = groups.first(where: { $0.group == target }), source.restricts(digit, with: group) {
+            for atom in (source.digits[digit] ?? []) + (group.digits[digit] ?? []) {
+              rings[atom, default: Ring()].linkedGroups.formUnion([source.group, target])
+            }
+          } else {
+            for cell in boxes.groups[target] where board.values[cell] == 0 && board.candidates[cell] & bit != 0
+              && source.sees(cell, digit: digit) {
+              rings[cell * 10 + digit, default: Ring()].partialGroups.insert(target)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 struct BoxToolState: Codable, Equatable {
+  private enum CodingKeys: String, CodingKey { case groups, alsMarks, candidateMarks }
   var groups = Array(repeating: Set<Int>(), count: 6)
+  private(set) var alsMarks = Array(repeating: Set<Int>(), count: 6)
+  private(set) var candidateMarks = Array(repeating: Set<Int>(), count: 6)
+  var alsMarkMasks: [UInt16] {
+    alsMarks.map { $0.reduce(UInt16(0)) { $0 | NativeBoardSnapshot.bit(UInt8($1)) } }
+  }
   var footprint: Set<Int> { groups.reduce(into: []) { $0.formUnion($1) } }
 
+  init() {}
+
+  init(from decoder: Decoder) throws {
+    let data = try decoder.container(keyedBy: CodingKeys.self)
+    groups = try data.decode([Set<Int>].self, forKey: .groups)
+    alsMarks = try data.decodeIfPresent([[Int]].self, forKey: .alsMarks)?.map(Set.init) ?? alsMarks
+    candidateMarks = try data.decodeIfPresent([[Int]].self, forKey: .candidateMarks)?.map(Set.init) ?? candidateMarks
+    try validate()
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var data = encoder.container(keyedBy: CodingKeys.self)
+    try data.encode(groups, forKey: .groups)
+    if candidateMarks.contains(where: { !$0.isEmpty }) {
+      try data.encode(candidateMarks.map { $0.sorted() }, forKey: .candidateMarks)
+    }
+    if alsMarks.contains(where: { !$0.isEmpty }) {
+      try data.encode(alsMarks.map { $0.sorted() }, forKey: .alsMarks)
+    }
+  }
+
   func validate() throws {
-    guard groups.count == 6, groups.allSatisfy({ $0.allSatisfy((0..<81).contains) }) else {
+    guard groups.count == 6, groups.allSatisfy({ $0.allSatisfy((0..<81).contains) }),
+          candidateMarks.count == groups.count, candidateMarks.allSatisfy({ marks in marks.allSatisfy {
+            (0..<81).contains($0 / 10) && (1...9).contains($0 % 10)
+          } }),
+          alsMarks.count == groups.count, alsMarks.allSatisfy({ $0.allSatisfy((1...9).contains) }) else {
       throw BoardFileError.invalid
     }
+  }
+
+  func als(in board: NativeBoardSnapshot) -> [BoxALS] {
+    groups.enumerated().compactMap { group, members in
+      BoxALS(group: group, cells: members, marks: alsMarks[group], board: board)
+    }
+  }
+
+  mutating func editCandidate(cell: Int, digit: Int, group: Int, erase: Bool, board: NativeBoardSnapshot) {
+    guard groups.indices.contains(group), (0..<81).contains(cell), (1...9).contains(digit),
+          (board.values[cell] == 0 && board.candidates[cell] & NativeBoardSnapshot.bit(UInt8(digit)) != 0) ||
+            (!board.fixed[cell] && Int(board.values[cell]) == digit) else { return }
+    let atom = cell * 10 + digit
+    if erase || candidateMarks[group].contains(atom) { candidateMarks[group].remove(atom) }
+    else { candidateMarks[group].insert(atom) }
+
+    guard let als = BoxALS(group: group, cells: groups[group], board: board),
+          let occurrences = als.digits[digit], occurrences.contains(atom) else { return }
+    if candidateMarks[group].isDisjoint(with: occurrences) { alsMarks[group].remove(digit) }
+    else { alsMarks[group].insert(digit) }
+  }
+
+  mutating func pruneALS(on board: NativeBoardSnapshot) {
+    for group in candidateMarks.indices where !candidateMarks[group].isEmpty {
+      candidateMarks[group] = candidateMarks[group].filter { atom in
+        let cell = atom / 10, digit = UInt8(atom % 10)
+        return board.candidates[cell] & NativeBoardSnapshot.bit(digit) != 0 || (!board.fixed[cell] && board.values[cell] == digit)
+      }
+    }
+    guard alsMarks.contains(where: { !$0.isEmpty }) else { return }
+    let valid = als(in: board)
+    for group in alsMarks.indices { alsMarks[group] = valid.first { $0.group == group }?.marks ?? [] }
+  }
+
+  func alsMarkGroup(at cell: Int, activeGroup: Int) -> Int? {
+    if groups[activeGroup].contains(cell) { return activeGroup }
+    let hits = groups.indices.filter { groups[$0].contains(cell) }
+    return hits.count == 1 ? hits.first : nil
+  }
+
+  mutating func eraseCandidateMarks(in bounds: CGRect, group: Int, board: NativeBoardSnapshot, geometry: BoardGeometry) {
+    guard groups.indices.contains(group) else { return }
+    func hit(_ atom: Int) -> Bool {
+      let cell = atom / 10
+      let slot = geometry.rect(cell, digit: board.values[cell] == 0 ? atom % 10 : 0)
+      return (bounds.minX...bounds.maxX).contains(slot.midX) && (bounds.minY...bounds.maxY).contains(slot.midY)
+    }
+    let als = BoxALS(group: group, cells: groups[group], marks: alsMarks[group], board: board)
+    let erasedDigits = als.map { group in
+      group.marks.filter { group.digits[$0]?.contains(where: hit) == true }
+    } ?? []
+    alsMarks[group].subtract(erasedDigits)
+    candidateMarks[group] = candidateMarks[group].filter { !erasedDigits.contains($0 % 10) && !hit($0) }
+  }
+
+  mutating func clearALS(group: Int) {
+    alsMarks[group].removeAll()
   }
 
   func statistics(group: Int, board: NativeBoardSnapshot) -> (cells: Int, digits: Int) {
@@ -78,13 +251,14 @@ struct BoxToolState: Codable, Equatable {
     if erase {
       for i in groups.indices where deleteGroup == nil || i == deleteGroup {
         groups[i].subtract(affected)
+        candidateMarks[i] = candidateMarks[i].filter { !affected.contains($0 / 10) }
       }
     } else {
       groups[group].formUnion(affected)
     }
   }
 
-  private static func componentStarts(_ cells: Set<Int>) -> Set<Int> {
+  static func componentStarts(_ cells: Set<Int>) -> Set<Int> {
     var remaining = cells
     var starts = Set<Int>()
     while let first = remaining.min() {
@@ -176,6 +350,10 @@ struct BoxToolState: Codable, Equatable {
 
 extension BoxToolState {
   mutating func clear(group: Int?) {
-    for i in groups.indices where group == nil || group == i { groups[i].removeAll() }
+    for i in groups.indices where group == nil || group == i {
+      groups[i].removeAll()
+      candidateMarks[i].removeAll()
+      clearALS(group: i)
+    }
   }
 }

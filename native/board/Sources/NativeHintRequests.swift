@@ -1,9 +1,16 @@
 import Foundation
 
+enum NativeHintAnnotations {
+    case boxes([Set<Int>])
+    case markedALS([Set<Int>])
+    case chain
+}
+
 enum NativeHintAnswer {
-    case step(NativeHintStep, stages: [NativeHintStage]? = nil, partial: Bool = false, index: Int = 0)
+    case step(NativeHintStep, stages: [NativeHintStage]? = nil, partial: Bool = false, index: Int = 0,
+              annotations: NativeHintAnnotations? = nil, invalidChainRelations: Set<ChainToolRelation>? = nil)
     case noMatch
-    case notice(String)
+    case notice(String, invalidChainRelations: Set<ChainToolRelation>? = nil)
 }
 
 /// Owned by the main thread. Workers only see immutable captures and return a value.

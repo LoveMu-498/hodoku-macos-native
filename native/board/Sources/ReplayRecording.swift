@@ -21,6 +21,7 @@ struct NativeReplayFrame: Codable, Equatable {
     var text = ""
     var page: BoardPage
     var previewPNG: Data?
+    var branchProofs: [ReplayBranchProof]?
     var displayJSON: Data?
     var exchangeBlockReason: String?
     var incompleteDisplay: Bool?

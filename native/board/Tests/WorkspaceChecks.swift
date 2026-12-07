@@ -62,6 +62,32 @@ enum WorkspaceChecks {
             do { _ = try NativeDesktopWorkspace.decode(path); throw Failure(description: "Java settings are still dispatched") }
             catch is WorkspaceProblem {}
         }
+        let nativeSettings = root.appendingPathComponent("合法设置.hodoku-settings")
+        var importedSettings = NativeWorkspacePreferences()
+        importedSettings.appearance = "DARK"
+        let settingsData = try JSONEncoder().encode(importedSettings)
+        try settingsData.write(to: nativeSettings)
+        guard case let .settings(decodedSettings) = try NativeDesktopWorkspace.decode(nativeSettings) else {
+            throw Failure(description: "native settings did not dispatch to the settings importer")
+        }
+        try check(decodedSettings == importedSettings, "native settings survived decoding and validation")
+        try check(try NativeWorkspacePreferences.importNative(nativeSettings, byteLimit: settingsData.count) == importedSettings,
+                  "native settings exactly at the limit were rejected")
+        do {
+            _ = try NativeWorkspacePreferences.importNative(nativeSettings, byteLimit: settingsData.count - 1)
+            throw Failure(description: "native settings over the limit were accepted")
+        } catch is WorkspaceProblem {}
+        let emptySettings = root.appendingPathComponent("空设置.hodoku-settings")
+        try Data().write(to: emptySettings)
+        let directorySettings = root.appendingPathComponent("目录.hodoku-settings")
+        try fm.createDirectory(at: directorySettings, withIntermediateDirectories: false)
+        for url in [emptySettings, directorySettings] {
+            do {
+                _ = try NativeDesktopWorkspace.decode(url)
+                throw Failure(description: "non-file or empty settings were accepted")
+            } catch is WorkspaceProblem {}
+        }
+        print("PASS native settings open, exact size limit, and empty/non-regular rejection")
         let first = NativeDesktopWorkspace(directory: root.appendingPathComponent("首次启动"), legacyRoot: retiredSettings, supply: supply)
         var firstResult: Bool?
         first.start { firstResult = $0 }

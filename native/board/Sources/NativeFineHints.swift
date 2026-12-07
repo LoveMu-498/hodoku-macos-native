@@ -5,7 +5,7 @@ import Foundation
 enum NativeFineHints {
   enum Scope: Equatable {
     case digits(Set<UInt8>)
-    case chain(NativeFineChain)
+    case chain(NativeFineChain, allowingSegment: Bool = false)
     case boxes(Set<Int>, active: Bool, allowPartial: Bool, groups: [Set<Int>] = [])
   }
   static let priority = """
@@ -60,6 +60,40 @@ enum NativeFineHints {
     let step: NativeHintStep
     let partial: Bool
   }
+
+  static func markedALS(
+    _ groups: [Set<Int>], marks: [UInt16], board: NativeBoardSnapshot,
+    config: NativeSolverConfig, cancelled: () -> Bool
+  ) throws -> NativeHintStep? {
+    guard groups.count == marks.count else { return nil }
+    let selected = zip(groups, marks).filter { $0.1 != 0 }
+    guard !selected.isEmpty, selected.allSatisfy({ $0.0.allSatisfy((0..<81).contains) }) else { return nil }
+    let members = selected.map { group, _ in group.filter { board.values[$0] == 0 } }
+    guard members.allSatisfy({ (1...8).contains($0.count) }) else { return nil }
+    let evidence = zip(members, selected).map { cells, selected in
+      cells.sorted().map(String.init).joined(separator: ",") + ":" + String(selected.1)
+    }.joined(separator: ";")
+    let kinds = ["ALS_XZ", "ALS_XY_WING", "ALS_XY_CHAIN"]
+    let count = Set(members).count
+    func search(_ mode: String, kinds: [String]) throws -> NativeHintStep? {
+      var settings = config
+      settings.searchOptions["markedAls"] = mode + ";" + evidence
+      for kind in kinds {
+        if cancelled() { return nil }
+        let result = try NativeLogicalEngine.rate(
+          board, config: settings, only: kind, catalogue: true, cancelled: cancelled)
+        if let step = result.steps.first?.hint(), step.applying(to: board) != nil { return step }
+      }
+      return nil
+    }
+    if count > 1, let step = try search("authored", kinds: [kinds[min(count - 2, 2)]]) {
+      return step
+    }
+    return try search("named", kinds: kinds.filter { kind in
+      config.rules.contains { $0.kind == kind && $0.allEnabled }
+    })
+  }
+
   static func lookup(
     _ scope: Scope, board: NativeBoardSnapshot, config: NativeSolverConfig,
     preferredDigit: UInt8? = nil, preparingSingles: Bool = false, cancelled: () -> Bool
@@ -95,7 +129,7 @@ enum NativeFineHints {
       guard (1...2).contains(ds.count) else { return [] }
       policy.searchOptions["fineProofDigits"] = ds.sorted().map(String.init).joined(separator: ",")
       box = false
-    case .chain(let path):
+    case .chain(let path, _):
       policy.searchOptions["fineProofCells"] = path.cells.sorted().map(String.init).joined(separator: ",")
       box = false
     case .boxes(let cs, _, _, _):
@@ -228,7 +262,7 @@ enum NativeFineHints {
             live($0.element, s.values[min(s.values.count - 1, $0.offset)])
           })
     else { return 0 }
-    if case .chain(let path) = scope { return path.matches(s) ? 3 : 0 }
+    if case .chain(let path, let allowingSegment) = scope { return path.matches(s, allowingSegment: allowingSegment) ? 3 : 0 }
     var premise = Set<Int>()
     var singleChain = true
     if indexedPremises.contains(s.kind) || fish(s.kind) || rectangle(s.kind) {

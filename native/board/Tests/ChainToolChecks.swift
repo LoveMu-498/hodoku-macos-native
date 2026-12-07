@@ -93,10 +93,46 @@ enum ChainToolChecks {
       }
       require(conclusion == row[3], "\(row[1]) conclusion \(conclusion)")
       require(result.step == nil || !result.stages.isEmpty, "missing proof for \(row[1])")
+      if row[1] == "assumed" {
+        require(result.invalidRelations == [ChainToolRelation(chain.nodes[1], chain.nodes[0], strong: true)],
+                "An assumed strong edge is flagged independent of traversal direction")
+      }
+      if ["group-strong", "group-loop", "no-conclusion", "als"].contains(row[1]) {
+        require(result.invalidRelations.isEmpty, "Verified edges stay unmarked in \(row[1])")
+      }
       cases += 1
     }
+    let full = NativeBoardSnapshot(values: Array(repeating: 0, count: 81), fixed: Array(repeating: false, count: 81),
+                                   candidates: Array(repeating: 511, count: 81), userCandidates: Array(repeating: 0, count: 81))
+    try privatePremise(on: full)
+    try compoundBoxProof(on: full)
+    let mixed = path([[1], [11], [22], [23]], [true, false, false])
+    let mixedAnalysis = try mixed.analyze(board: full)
+    require(mixedAnalysis.invalidRelations == [ChainToolRelation(mixed.nodes[0], mixed.nodes[1], strong: true),
+                                               ChainToolRelation(mixed.nodes[1], mixed.nodes[2], strong: false)],
+            "Only the unchecked strong and weak edges are returned in a mixed chain")
+    let unrelated = path([[1], [22]], [false])
+    let withoutConclusion = try unrelated.analyze(board: full)
+    require(withoutConclusion.status == .invalid && withoutConclusion.step == nil &&
+            withoutConclusion.invalidRelations == [ChainToolRelation(unrelated.nodes[0], unrelated.nodes[1], strong: false)],
+            "An unsupported weak edge is returned even without any conclusion")
+    for mode in [BoardColorMode.light, .dark] {
+      let appearance = NativeBoardAppearance().rendered(mode)
+      for color in 0..<6 {
+        let strong = ChainToolEdge(strong: true, color: color)
+        let weak = ChainToolEdge(strong: false, color: color)
+        require(appearance.chainStrokeColor(strong, invalid: false) != appearance.chainStrokeColor(weak, invalid: false),
+                "Strong and weak edges have different colors in each palette")
+        require(appearance.chainStrokeColor(strong, invalid: true) == appearance.chainStrokeColor(weak, invalid: true),
+                "Both invalid strengths use the same warning color")
+      }
+    }
     try previewCases(rows: rows)
+#if COMBINED_BOARD_CHECKS
+    try alsAuthoring(board: BoardChecks.alsScreenshotBoard())
+#endif
     drawingGeometry()
+    drawingMotion()
     cases += rows.filter { ["P", "I"].contains($0[0]) }.count
     var box = BoxToolState()
     let center = CGPoint(x: geometry.rect(40).midX, y: geometry.rect(40).midY)
@@ -126,40 +162,229 @@ enum ChainToolChecks {
     )
   }
 
+  static func privatePremise(on full: NativeBoardSnapshot) throws {
+    var real = full
+    for cell in 3...8 { real.candidates[cell] &= ~NativeBoardSnapshot.bit(1) }
+    let origin = path([[1], [11]], [true])
+    var scratch = BoardPage(board: real)
+    scratch.ink.strokes = [InkStroke(kind: .cross, group: 1, width: 0.005, cell: 2, digit: 1, start: true)]
+    let premise = ChainPremise(page: scratch, group: 1)!
+    var chains = ChainToolState(paths: [origin, path([[801]], [])], active: 0)
+    require(chains.setActivePremise(premise) && chains.paths[1].premise == nil, "A premise belongs only to the selected path")
+    chains.paths.removeLast()
+    let privatePath = chains.assembled()!
+    let analysis = try privatePath.conditionalAnalysis(on: real)
+    require(analysis.status == .proven && analysis.step?.authoredConclusions?.falses.contains(91) == true,
+            "A chain on three possible row positions missed its conditional intersection after excluding the third position")
+    require(analysis.step?.applying(to: real) == nil && analysis.stages.first?.text.contains("R1C3") == true,
+            "The conditional reading lost its premise or could apply its deletion to the real board")
+    let unconditioned = try origin.analyze(board: real)
+    require(unconditioned.status == .assumed, "The extra row position should prevent a real strong link")
+    require(tryJSON(chains)?.activePremise == premise, "Reload lost the chain-local assumption")
+    let old = Data(#"{"paths":[{"nodes":[{"atoms":[1],"color":0}],"edges":[],"closed":false}],"active":0,"nextStrong":true}"#.utf8)
+    let legacy = try JSONDecoder().decode(ChainToolState.self, from: old)
+    require(legacy.activePremise == nil && legacy.paths[0].nodes[0].atoms == [1], "A pre-premise chain changed on load")
+  }
+
+  static func compoundBoxProof(on full: NativeBoardSnapshot) throws {
+    var real = full
+    real.candidates[0] = NativeBoardSnapshot.bit(3) | NativeBoardSnapshot.bit(9)
+    real.candidates[1] = real.candidates[0]
+    real.candidates[2] = NativeBoardSnapshot.bit(3) | NativeBoardSnapshot.bit(8)
+    var scratch = BoardPage(board: real)
+    scratch.ink.strokes = [InkStroke(kind: .cross, group: 1, width: 0.005, cell: 80, digit: 5, start: true)]
+    var game = BoardProgress(current: scratch)
+    var confirmed = [HypothesisBatch]()
+    for cells: Set<Int> in [[0, 1], [2]] {
+      let source = HypothesisSource.boxes(cells)
+      guard var batch = scratch.prepareHypothesisDeduction(group: 1, source: source, evaluate: { board, ink in
+        source.batch(on: board, group: 1, ink: ink)
+      }) else { fatalError("Boxing the pair followed by the single must yield two steps") }
+      batch.sequence = confirmed.count + 1
+      confirmed.append(batch)
+      scratch.hypothesisBatches = confirmed
+      scratch.refreshHypothesisInk()
+    }
+    game.prepareIndependentInkHistory()
+    game.hypothesisSequence = 2
+    game.recordHypothesis(.batches(confirmed), origin: .ink)
+    let result = HypothesisFact(atom: 28, truth: true)
+    require(game.current.ink.strokes.compactMap(HypothesisFact.init).contains(result) &&
+            game.current.hypothesisBatches?.map(\.source) == [.boxes([0, 1]), .boxes([2])] &&
+            game.current.boxes == BoxToolState() && game.current.board == real,
+            "Conversion must retain both box proofs and their dependent single without changing ordinary S or the real board")
+    require(game.inkHistory.undo.count == 1 && game.restoreHypothesis(origin: .ink, forward: false) &&
+            game.current.hypothesisBatches == nil && game.current.ink.strokes.allSatisfy(\.start),
+            "One P undo must remove both steps but keep the original starter")
+    let data = try JSONEncoder().encode(game)
+    var loaded = try JSONDecoder().decode(BoardProgress.self, from: data)
+    try loaded.validate()
+    require(loaded.restoreHypothesis(origin: .ink, forward: true) && loaded.current == scratch,
+            "Redo after loading must restore both proofs and their projections")
+    let frame = confirmed[1].proofFrame(in: loaded.current, visual: .init(), general: .init())
+    require(frame?.page.boxes.groups[1] == [2] && frame?.page.board.candidates[2] == NativeBoardSnapshot.bit(8) &&
+            frame?.page.ink.strokes.compactMap(HypothesisFact.init).contains(result) == true &&
+            loaded.current.board == real && loaded.current.boxes.footprint.isEmpty,
+            "The recorded single must show the temporary box and exact candidate input without editing S or the real board")
+  }
+
+  static func drawingMotion() {
+    let a = path([[15], [75]], [true]), b = path([[75], [85]], [false])
+    let reverse = path([[75], [15]], [true])
+    let added = BoardChainMotion.difference(from: [a], to: [a, b]).added
+    require(added.count == 1 && added[0].position == .init(path: 1, edge: 0), "animate the newest directed edge")
+    let repeated = BoardChainMotion.difference(from: [a], to: [a, a])
+    require(repeated.added.first?.position == .init(path: 1, edge: 0), "identical parallel edges preserve their count")
+    let reversed = BoardChainMotion.difference(from: [a], to: [reverse])
+    require(reversed.removed.count == 1 && reversed.added.count == 1, "reversing an edge changes its direction")
+    let normal = BoardChainMotion.Timing.reveal(at: 1, after: nil)
+    let rapid = BoardChainMotion.Timing.reveal(at: 1.04, after: 1)
+    let later = BoardChainMotion.Timing.reveal(at: 2, after: 1.04)
+    require(rapid.duration < normal.duration && later.duration == normal.duration, "successive edges fast-forward")
+    let now = 1.06
+    let marker = normal.fraction(at: now)
+    let retreat = normal.reversed(at: now)
+    require(marker > 0 && marker < 1 && retreat.fraction(at: now) == marker
+                && retreat.fraction(at: now + 0.03) < marker && retreat.fraction(at: now + 1) == 0,
+            "cancellation retreats from the current tip")
+    let current = ChainToolState(paths: [a]).routes(geometry, board: nil)[0][0]!
+    let partial = current.prefix(marker)
+    require(partial.start == current.start && partial.end == current.point(marker)
+                && current.prefix(1).end == current.end, "the sweep traces the existing path without changing saved geometry")
+    let curved = ChainToolRoute(start: .zero, end: CGPoint(x: 140, y: 12),
+                                controls: (CGPoint(x: 12, y: 60), CGPoint(x: 20, y: 40)))
+    let samples = curved.parameters(at: [0, 0.25, 0.5, 0.75, 1])
+    require(samples.first == 0 && samples.last == 1 && samples[2] > 0.6,
+            "the animated tip uses path distance to follow the composited shaft")
+    require(curved.parameters(at: [1, 0.5, 0]) == [1, samples[2], 0],
+            "advancing and retreating use the same route distance")
+    let visible: CGFloat = 0.34
+    require(normal.reversed(at: now, visible: visible).fraction(at: now) == visible,
+            "interruption begins at the fraction that Core Animation was presenting")
+    print("PASS free-chain presentation timing, rapid commit and interrupted retraction")
+  }
+
   static func drawingGeometry() {
     for size in [340, 830, 1700] {
       let g = BoardGeometry(bounds: CGRect(x: 0, y: 0, width: size, height: size))
       func clearance(_ samples: [CGPoint], from center: CGPoint) -> CGFloat {
         samples.map { hypot($0.x - center.x, $0.y - center.y) }.min()!
       }
-      func checkEndpoints(_ route: ChainToolRoute, _ a: Int, _ b: Int) {
-        let points = route.samples(count: 48)
-        for atom in [a, b] {
-          require(clearance(points, from: ChainToolNode.point(atom, g)) >= g.unit * 0.214,
-                  "edge must clear the candidate ring and active cue")
+      func checkArrow(_ route: ChainToolRoute, _ from: Int, _ to: Int) {
+        let a = ChainToolNode.point(from, g), b = ChainToolNode.point(to, g)
+        let head = route.authoredArrow(unit: g.unit)
+        var vertices: [CGPoint] = []
+        var closed = false
+        head.applyWithBlock { element in
+          switch element.pointee.type {
+          case .moveToPoint, .addLineToPoint: vertices.append(element.pointee.points[0])
+          case .closeSubpath: closed = true
+          default: break
+          }
         }
+        require(vertices.count == 3 && vertices[1] == route.end && closed,
+                "both strengths use the answer preview's filled terminal arrow")
+        let base = CGPoint(x: (vertices[0].x + vertices[2].x) / 2, y: (vertices[0].y + vertices[2].y) / 2)
+        let dx = route.end.x - base.x, dy = route.end.y - base.y
+        let tx = b.x - route.end.x, ty = b.y - route.end.y
+        require((dx * tx + dy * ty) / (hypot(dx, dy) * hypot(tx, ty)) > 0.9,
+                "the arrow approaches the destination ring in the direction it points")
+        require(hypot(route.start.x - a.x, route.start.y - a.y) >= g.unit * 0.143 &&
+                hypot(route.end.x - b.x, route.end.y - b.y) >= g.unit * 0.143, "keep room for the ring and its outer cue")
+        require(clearance(vertices, from: a) > g.unit * 0.12 &&
+                clearance(vertices, from: b) > g.unit * 0.139, "arrowhead stays outside both candidate rings")
       }
       let near = path([[402], [405]], [false])
       let reverse = path([[405], [402]], [true])
-      let lanes = ChainToolState(paths: [near, reverse]).routes(g, board: nil)
+      let compact = ChainToolState(paths: [near, reverse])
+      let rings = compact.candidateRings(g, board: nil)
+      require(rings[402]!.width < g.candidateChainRing(402).width * 0.76, "touching markers make room for an arrow")
+      let lanes = compact.routes(g, board: nil)
       let weak = lanes[0][0]!, strong = lanes[1][0]!
-      checkEndpoints(weak, 402, 405)
-      checkEndpoints(strong, 405, 402)
+      require(weak.isCompact && strong.isCompact, "adjacent candidates use a compact terminal arrow")
+      checkArrow(weak, 402, 405)
+      checkArrow(strong, 405, 402)
       require(hypot(weak.point(0.5).x - strong.point(0.5).x, weak.point(0.5).y - strong.point(0.5).y) > g.unit * 0.15,
               "opposite arrows between adjacent candidates must use separate lanes")
-      let crossing = path([[715], [253]], [true])
-      let withRing = ChainToolState(paths: [crossing, path([[712]], [])]).routes(g, board: nil)[0][0]!
-      require(clearance(withRing.samples(count: 120), from: ChainToolNode.point(712, g)) > g.unit * 0.20,
-              "long edge must avoid the neighboring ring at its origin")
+
       var board = NativeBoardSnapshot(
         values: Array(repeating: 0, count: 81), fixed: Array(repeating: false, count: 81),
         candidates: Array(repeating: 511, count: 81), userCandidates: Array(repeating: 0, count: 81))
-      let betweenSlots = ChainToolState(paths: [path([[565], [652]], [true])]).routes(g, board: board)[0][0]!
-      let gap = betweenSlots.samples(count: 48)
-      for atom in [567, 568, 569] {
-        require(clearance(gap, from: ChainToolNode.point(atom, g)) > g.unit * 0.115,
-                "edge has a visible route between tightly spaced digits")
+      let crowded = path([[646], [666], [663], [662]], [false, true, false])
+      let compactRoutes = ChainToolState(paths: [crowded]).routes(g, board: board)[0]
+      require(!compactRoutes[0]!.isCompact && compactRoutes[1]!.isCompact && compactRoutes[2]!.isCompact,
+              "compact endpoints are confined to nearby candidates")
+      checkArrow(compactRoutes[1]!, 666, 663)
+      checkArrow(compactRoutes[2]!, 663, 662)
+      let sameCorridor = ChainToolState(paths: [path([[285], [335]], [true]),
+        path([[335], [285]], [false]), path([[295], [345]], [false])]).routes(g, board: nil)
+      let midpoints = sameCorridor.map { $0[0]!.point(0.5) }
+      for i in midpoints.indices {
+        for j in midpoints.indices where j > i {
+          require(hypot(midpoints[i].x - midpoints[j].x, midpoints[i].y - midpoints[j].y) > g.unit * 0.14,
+                  "parallel or reverse edges across the same corridor separate")
+        }
       }
+      let denseCorridor = ChainToolState(paths: [path([[285], [335]], [true]),
+        path([[335], [285]], [false]), path([[295], [345]], [false])]).routes(g, board: board)
+      for (line, endpoints) in zip(denseCorridor, [(285, 335), (335, 285), (295, 345)]) {
+        let route = line[0]!
+        checkArrow(route, endpoints.0, endpoints.1)
+        let start = ChainToolNode.point(endpoints.0, g), end = ChainToolNode.point(endpoints.1, g)
+        let points = route.samples(count: 24)
+        require(zip(points, points.dropFirst()).allSatisfy { ($1.x - $0.x) * (end.x - start.x) > 0 },
+                "each overlapping horizontal arrow advances directly toward its own target")
+        require(points.allSatisfy { abs($0.y - start.y) < g.unit * 0.49 },
+                "ordinary candidates do not push overlapping arrows into another candidate row")
+      }
+      let fan = ChainToolState(paths: [path([[466], [694]], [true]),
+        path([[556], [694]], [false]), path([[646], [694]], [true]),
+        path([[694], [706]], [false])]).routes(g, board: board)
+      for (i, route) in fan.prefix(3).enumerated() {
+        checkArrow(route[0]!, [466, 556, 646][i], 694)
+        for other in fan.prefix(i) {
+          let p = route[0]!.end, q = other[0]!.end
+          require(hypot(p.x - q.x, p.y - q.y) > g.unit * 0.10,
+                  "shared target keeps ports far enough apart under obstacle avoidance")
+        }
+      }
+      let crossing = ChainToolState(paths: [path([[195], [595]], [true]), path([[235], [555]], [false])])
+      let crossingRoutes = crossing.routes(g, board: nil)
+      require(crossingRoutes[0][0]!.underpasses.count == 1 && crossingRoutes[1][0]!.underpasses.isEmpty,
+              "a crossing creates a gap on the lower arrow without a false joint")
+      let later = crossing.routes(g, board: nil, later: [.chainEdge([195], [595])])
+      require(later[0][0]!.underpasses.isEmpty && later[1][0]!.underpasses.count == 1,
+              "the gap respects the order of the live annotation layers")
+
+      var cachedFrame = BoardFrame(page: BoardPage(board: .blank, chains: crossing))
+      for atom in [195, 595, 235, 555] {
+        cachedFrame.page.board.candidates[atom / 10] |= NativeBoardSnapshot.bit(UInt8(atom % 10))
+      }
+      let cache = BoardPainter.ChainLayoutCache()
+      let original = cache.layout(for: cachedFrame, geometry: g)
+      cachedFrame.selected = 42
+      cachedFrame.digitFilter = 16
+      require(cache.layout(for: cachedFrame, geometry: g).routes[0][0]?.underpasses == original.routes[0][0]?.underpasses,
+              "selection and filtering keep the crossing geometry")
+      cachedFrame.later = [.chainEdge([195], [595])]
+      require(cache.layout(for: cachedFrame, geometry: g).routes[1][0]?.underpasses.count == 1,
+              "the cached crossing updates when annotation order changes")
+      let larger = BoardGeometry(bounds: g.bounds.insetBy(dx: -20, dy: -20))
+      let resized = cache.layout(for: cachedFrame, geometry: larger)
+      require(resized.rings[195] != original.rings[195]
+                && resized.rings[195] == crossing.candidateRings(larger, board: cachedFrame.page.board)[195],
+              "the cached ring moves with the resized board")
+      cachedFrame.page.board.candidates[19] = 0
+      require(cache.layout(for: cachedFrame, geometry: larger).routes[0][0] == nil,
+              "the cached route disappears with its candidate")
+
+      let neighboring = ChainToolState(paths: [path([[715], [253]], [true]), path([[712]], [])])
+      let neighboringRings = neighboring.candidateRings(g, board: nil)
+      let withRing = neighboring.routes(g, board: nil, rings: neighboringRings)[0][0]!
+      checkArrow(withRing, 715, 253)
+      require(clearance(withRing.samples(count: 120), from: ChainToolNode.point(712, g))
+                > neighboringRings[712]!.width / 2 + g.unit * 0.04,
+              "long edge must avoid the neighboring ring at its origin")
       board.values[41] = 3
       board.candidates[41] = 0
       let viaValue = ChainToolState(paths: [path([[329], [501]], [true])]).routes(g, board: board)[0][0]!
@@ -270,6 +495,74 @@ enum ChainToolChecks {
     let roles = composite.byRole.keys.sorted().map(String.init).joined(separator: ",")
     require(rows.first { $0[1] == "group-source-order" }?[2] == order, "Java source order")
     require(rows.first { $0[1] == "source-roles" }?[2] == roles, "Java source roles")
+  }
+
+  static func alsAuthoring(board: NativeBoardSnapshot) throws {
+    func mask(_ digits: [UInt8]) -> UInt16 { digits.reduce(0) { $0 | NativeBoardSnapshot.bit($1) } }
+    var boxes = BoxToolState()
+    boxes.groups[0] = [13, 22]
+    boxes.groups[1] = [58]
+    boxes.groups[2] = [66]
+    for (cell, digit, group) in [(13, 3, 0), (58, 3, 1), (58, 1, 1), (66, 1, 2)] {
+      boxes.editCandidate(cell: cell, digit: digit, group: group, erase: false, board: board)
+    }
+    var session = ChainToolSession()
+    func click(_ atom: Int, preview: Bool = true, state: inout ChainToolState) {
+      let press = BoardPress(at: 0, point: ChainToolNode.point(atom, geometry), button: .left,
+                             modifiers: [], cell: atom / 10, digit: atom % 10)
+      session.click(press, twice: false, preciseEligible: false, palette: 4, deleteGroup: nil,
+                    preview: preview, board: board, state: &state, boxes: boxes)
+    }
+    var started = ChainToolState()
+    require(started.previewRelations(board: board, boxes: boxes).keys.contains { $0.atoms == [133, 223] },
+            "no-tail preview displays the whole marked ALS proposition")
+    click(223, state: &started)
+    require(started.paths.first?.nodes.first?.atoms == [133, 223] && started.paths.first?.nodes.first?.color == 4,
+            "clicking either marked candidate starts a full node in the active free-chain color")
+    var fromOrdinary = ChainToolState(nextStrong: false)
+    click(313, preview: false, state: &fromOrdinary)
+    click(133, state: &fromOrdinary)
+    require(fromOrdinary.assembled()?.nodes.contains(where: { $0.atoms == [133, 223] }) == true,
+            "an ordinary candidate can connect weakly to a full marked ALS proposition")
+
+    var authored = ChainToolState()
+    click(139, preview: false, state: &authored)
+    for atom in [223, 583, 581, 661, 664, 484, 494] {
+      click(atom, state: &authored)
+      session.cancelPreviewChoice()
+    }
+    require(authored.paths.first?.nodes.map(\.atoms) == [[139], [133, 223], [583], [581], [661], [664], [484], [494]],
+            "the mixed chain uses complete ALS, RCC, and ordinary nodes in the clicked order")
+    guard let mixed = authored.assembled() else { fatalError("mixed ALS chain did not assemble") }
+    let analysis = try mixed.analyze(board: board)
+    var expected = Array(repeating: UInt16(0), count: 81)
+    expected[49] = mask([9])
+    require(analysis.status == .proven && analysis.step?.deletions == expected,
+            "the screenshot's mixed chain proves r6c5 minus 9 without depending on live box marks")
+    let proof = analysis.stages.map(\.text).joined(separator: "\n")
+    require(proof.contains("R2C5、R3C5") && proof.contains("的 3 落点跨组两两互见") && proof.contains("的 1 落点跨组两两互见"),
+            "the proof names both RCC links and the original ALS cells")
+    require(tryJSON(authored) == authored, "native replay preserves frozen ALS source data")
+
+    var changed = board
+    changed.candidates[13] &= ~mask([3])
+    authored.prune(board: changed)
+    require(authored.assembled() == mixed, "candidate loss does not shorten a submitted ALS chain")
+    let stale = try mixed.analyze(board: changed)
+    require(stale.status == .invalid && stale.step == nil, "removed candidates cannot support a stale deduction")
+
+    var uncertain = NativeBoardSnapshot(
+      values: Array(repeating: 0, count: 81), fixed: Array(repeating: false, count: 81),
+      candidates: Array(repeating: 511, count: 81), userCandidates: Array(repeating: 0, count: 81))
+    uncertain.candidates[0] = mask([1, 2])
+    guard let als = BoxALS(group: 0, cells: [0], board: uncertain) else { fatalError("bivalue ALS fixture") }
+    var guessed = path([[1], [11]], [true])
+    let ordinary = try guessed.analyze(board: uncertain)
+    require(ordinary.status == .assumed, "the guessed edge can only support a conditional conclusion")
+    guessed.nodes[0].als = ChainToolALSOrigin(als)
+    let unverified = try guessed.analyze(board: uncertain)
+    require(unverified.status == .invalid && unverified.step == nil,
+            "a marked ALS chain cannot apply a conclusion based on an assumed edge")
   }
 
   static func tryJSON(_ state: ChainToolState) -> ChainToolState? {

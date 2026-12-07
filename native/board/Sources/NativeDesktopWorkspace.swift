@@ -101,9 +101,7 @@ final class NativeDesktopWorkspace: ObservableObject {
         case "bak" where url.deletingPathExtension().pathExtension.lowercased() == "hcfg":
             throw WorkspaceProblem("请选择 .hodoku-settings 设置文件。")
         case "hodoku-settings":
-            let prefs = try JSONDecoder().decode(NativeWorkspacePreferences.self, from: Data(contentsOf: url))
-            try prefs.validate()
-            return .settings(prefs)
+            return .settings(try NativeWorkspacePreferences.importNative(url))
         case "xml", "bak":
             let incoming = try LegacySessionReader.read(url)
             var game = incoming.progress
@@ -403,7 +401,8 @@ final class NativeDesktopWorkspace: ObservableObject {
         next.mouse = mouse
         next.general = try next.resolvedGeneralOptions()
         try settingsFile.write(next)
-        board.visual = next.visual ?? NativeBoardAppearance()
+        let visual = next.visual ?? NativeBoardAppearance()
+        if board.visual != visual { board.visual = visual }
         board.mouseOptions = mouse
         board.generalOptions = next.general ?? NativeGeneralOptions()
         if generator != nil, next != preferences { cancelNewGame() }

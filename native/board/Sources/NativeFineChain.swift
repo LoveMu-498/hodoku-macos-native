@@ -50,44 +50,29 @@ struct NativeFineChain: Equatable {
     return cells
   }
 
-  func matches(_ step: NativeLogicalStep) -> Bool {
-    guard step.chains.count == 1, let chain = step.chains.first, chain.count >= 2 else { return false }
-    var proof: [[Int]] = []
-    for raw in chain {
-      guard raw > 0 else { return false }
-      let e = Int(raw), kind = (e >> 26) & 3, digit = e & 15
-      guard (1...9).contains(digit), kind <= 1 else { return false }
-      var cells = [(e >> 5) & 127]
-      if kind == 1 {
-        cells.append((e >> 12) & 127)
-        let third = (e >> 19) & 127
-        if third != 127 { cells.append(third) }
+  func matches(_ step: NativeLogicalStep, allowingSegment: Bool = false) -> Bool {
+    matchedEdges(in: step, allowingSegment: allowingSegment) != nil
+  }
+
+  /// Indices of the entire authored input in the native proof's edge order.
+  func matchedEdges(in step: NativeLogicalStep, allowingSegment: Bool) -> Set<Int>? {
+    guard step.chains.count == 1, let path = step.linearProof else { return nil }
+    let count = path.nodes.count
+    guard nodes.count <= count, !links.isEmpty, links.count <= path.edges.count,
+          !closed || path.closed && nodes.count == count,
+          allowingSegment || (nodes.count == count && closed == path.closed) else { return nil }
+    for start in path.nodes.indices where path.nodes[start].atoms == nodes[0] {
+      for direction in [1, -1] {
+        let route = nodes.indices.map { start + direction * $0 }
+        guard path.closed || route.allSatisfy(path.nodes.indices.contains) else { continue }
+        func wrap(_ offset: Int) -> Int { (offset + count) % count }
+        guard route.enumerated().allSatisfy({ nodes[$0.offset] == path.nodes[wrap($0.element)].atoms }) else { continue }
+        let matching = links.indices.map { wrap(route[$0] + (direction < 0 ? -1 : 0)) }
+        guard matching.allSatisfy(path.edges.indices.contains),
+              matching.enumerated().allSatisfy({ links[$0.offset] == path.edges[$0.element].strong }) else { continue }
+        return Set(matching)
       }
-      guard cells.allSatisfy({ $0 < 81 }), Set(cells).count == cells.count else { return false }
-      proof.append(cells.sorted().map { $0 * 10 + digit })
     }
-    let repeats = proof.first == proof.last
-    let loopTypes = ["CONTINUOUS_NICE_LOOP", "DISCONTINUOUS_NICE_LOOP",
-                     "GROUPED_CONTINUOUS_NICE_LOOP", "GROUPED_DISCONTINUOUS_NICE_LOOP"]
-    guard closed == (repeats || loopTypes.contains(step.kind)) else { return false }
-    if repeats { proof.removeLast() }
-    let count = proof.count
-    guard count == nodes.count, Set(proof).count == count else { return false }
-    var relations = chain.dropFirst().map { $0 & 16 != 0 }
-    if closed && !repeats { relations.append(chain[0] & 16 != 0) }
-    if !closed {
-      return nodes == proof && links == relations
-        || nodes.elementsEqual(proof.reversed()) && links.elementsEqual(relations.reversed())
-    }
-    guard let start = proof.firstIndex(of: nodes[0]) else { return false }
-    for direction in [1, -1] {
-      let equal = nodes.indices.allSatisfy { i in
-        let j = (start + count + direction * i) % count
-        let edge = direction > 0 ? j : (j + count - 1) % count
-        return nodes[i] == proof[j] && links[i] == relations[edge]
-      }
-      if equal { return true }
-    }
-    return false
+    return nil
   }
 }

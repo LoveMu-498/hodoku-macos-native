@@ -275,3 +275,4 @@ final class LegacySessionXML {
         return LegacyBean("default")
     }
 }
+

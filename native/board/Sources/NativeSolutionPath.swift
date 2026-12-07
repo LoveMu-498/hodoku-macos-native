@@ -46,6 +46,7 @@ private final class SolutionPathJob: ObservableObject {
     @Published private(set) var running = false
     private var current: BlockOperation?
     private(set) var requestID = UUID()
+    private(set) var config = NativeSolverConfig.standard
     private let queue: OperationQueue = {
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
@@ -64,6 +65,7 @@ private final class SolutionPathJob: ObservableObject {
         clear()
         let op = BlockOperation()
         current = op
+        self.config = config
         running = true
         requestID = UUID()
         op.addExecutionBlock { [weak self, weak op] in
@@ -89,6 +91,7 @@ struct NativeSolutionPathHeight: PreferenceKey {
 
 struct NativeSolutionPath: View {
     @ObservedObject var model: NativeBoardModel
+    let width: CGFloat
     @StateObject private var analysis = SolutionPathJob()
     @State private var expanded = Set<Int>()
     private var board: NativeBoardSnapshot { model.progress.current.board }
@@ -135,8 +138,13 @@ struct NativeSolutionPath: View {
                                     else { expanded.remove(i) }
                                 }
                             )) {
-                                Text(NativeHintReading(step: row.step, source: row.source).stages.last?.text ?? "")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                if let source = result.steps.first?.source,
+                                   let stage = NativeHintReading(step: row.step, source: row.source).stages.last {
+                                    SolutionPathReferenceText(model: model, stage: stage, board: source)
+                                        .frame(height: NativeHintTextMeasurements.height(
+                                            of: HintReadingText.pathText(stage), width: width - 18))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                         }
                     }.padding(.trailing, 4)
@@ -149,6 +157,9 @@ struct NativeSolutionPath: View {
             .accessibilityIdentifier("native-solution-path")
             .preference(key: NativeSolutionPathHeight.self, value: fittingHeight)
             .onAppear(perform: start)
+            .onReceive(analysis.$result) { result in
+                if let result { model.rememberFeedbackPath(result, config: analysis.config) }
+            }
             .onChange(of: board) { _ in start() }
             .onChange(of: model.solverConfig) { _ in start() }
             .onDisappear(perform: analysis.clear)
@@ -175,5 +186,27 @@ struct NativeSolutionPath: View {
         case .failed(let reason): Text(reason)
         case .cancelled: EmptyView()
         }
+    }
+}
+
+private struct SolutionPathReferenceText: NSViewRepresentable {
+    let model: NativeBoardModel
+    let stage: NativeHintStage
+    let board: NativeBoardSnapshot
+
+    func makeNSView(context: Context) -> HintReadingText {
+        let text = HintReadingText(frame: .zero)
+        text.isEditable = false
+        text.isSelectable = true
+        text.drawsBackground = false
+        text.textContainer?.widthTracksTextView = true
+        text.textContainerInset = NativeHintTextMeasurements.textInset
+        text.setAccessibilityIdentifier("native-solution-path-step")
+        return text
+    }
+
+    func updateNSView(_ text: HintReadingText, context: Context) {
+        text.setAccessibilityLabel(model.generalOptions.localized("步骤说明"))
+        text.showPath(stage, board: board, model: model)
     }
 }

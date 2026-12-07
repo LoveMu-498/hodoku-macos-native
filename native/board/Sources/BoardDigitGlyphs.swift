@@ -2,8 +2,7 @@
 import AppKit
 import CoreText
 
-/// The box keeps the row visually aligned, while the ink centroid compensates
-/// for asymmetric figures such as 4 and 7. Measure the actual configured face.
+/// Measure the actual configured face for placement and annotation clearance.
 final class BoardDigitGlyphs {
     private struct Glyph {
         let path: CGPath
@@ -77,8 +76,13 @@ final class BoardDigitGlyphs {
         let radiusY = max(glyph.center.y - glyph.bounds.minY, glyph.bounds.maxY - glyph.center.y)
         let fraction: CGFloat = candidate ? 0.335 : 0.43
         let scale = min(1, slot.width * fraction / radiusX, slot.height * fraction / radiusY)
+        // Keep the glyph size independent of the candidate's placement adjustment.
+        let center = candidate && (digit == 3 || digit == 9)
+            ? CGPoint(x: glyph.bounds.midX, y: glyph.bounds.midY) : glyph.center
+        // Shift seven by 0.20 pt at a cell width of 64 pt, in proportion to the slot.
+        let horizontalOffset = candidate && digit == 7 ? slot.width * (0.20 * 3 / 64) : 0
         let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: -scale,
-            tx: slot.midX - glyph.center.x * scale, ty: slot.midY + glyph.center.y * scale)
+            tx: slot.midX - center.x * scale + horizontalOffset, ty: slot.midY + center.y * scale)
         context.saveGState()
         context.concatenate(transform)
         context.setFillColor(color)

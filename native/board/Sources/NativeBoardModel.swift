@@ -20,6 +20,7 @@ final class NativeBoardModel: ObservableObject {
     var generalOptions = NativeGeneralOptions() {
         didSet {
             guard oldValue != generalOptions else { return }
+            if generalOptions.purePlayMode && !oldValue.purePlayMode { operationSounds.stop() }
             restartSelectionTimer()
             objectWillChange.send()
         }
@@ -75,15 +76,21 @@ final class NativeBoardModel: ObservableObject {
         guard isHintDrawerAvailable, collapsed != hintDrawerCollapsed else { return }
         objectWillChange.send()
         hintDrawerCollapsed = collapsed
-        if collapsed { hintHover(nil) }
+        if collapsed {
+            hintHover(nil)
+            setHintNavigatorActive(false)
+        }
     }
-    private let namedCatalogue: NativeTechniqueCatalogue
+    private let ordinaryCatalogue: NativeTechniqueCatalogue
+    private let borrowedCatalogue: NativeTechniqueCatalogue
+    private var namedCatalogue: NativeTechniqueCatalogue { inHeldHypothesis ? borrowedCatalogue : ordinaryCatalogue }
     private(set) var knownTechnique: NativeHintTechnique?
     private(set) var knownTechniqueInstance: String?
     private(set) var techniqueSelection: NativeTechniqueInstance?
     private var techniqueReadingID: UUID?
     var choosingTechnique: Bool {
-        (namedCatalogue.source != nil && techniqueReadingID == nil) || showingSolutionPath
+        if inHeldHypothesis { return borrowedCatalogue.source != nil }
+        return (namedCatalogue.source != nil && techniqueReadingID == nil) || showingSolutionPath
     }
     var canReturnToTechniqueChooser: Bool {
         guard canEdit, frozen == nil, let techniqueReadingID, let reading else { return false }
@@ -94,18 +101,35 @@ final class NativeBoardModel: ObservableObject {
     }
     @Published private var showingSolutionPath = false
     @Published var showingBoardSummary = false
+    @Published var showingAnnotationChoices = false
     var techniqueInstances: [NativeHintTechnique: [NativeHintStep]] { namedCatalogue.instances }
     var techniqueCatalogueID: UUID { namedCatalogue.sourceID }
+    private(set) var techniqueFocusID = UUID()
+    private(set) var wantsTechniqueFocus = true
     var currentReasoning: NativeHintMatchInput? { namedCatalogue.scope }
+    private struct ReasoningScope: Equatable {
+        let board: NativeBoardSnapshot
+        let input: NativeHintMatchInput
+    }
+    private var lastPanelReasoningScope: ReasoningScope?
     var staleReasoning: Bool {
         guard let context = namedCatalogue.context else { return false }
+        if namedCatalogue.boardChanged { return true }
         if let scope = currentReasoning {
-            return context.board != progress.current.board || scope != matchInput
+            return context.board != reasoningPage.board || scope != matchInput
         }
-        return context.board != progress.current.board
+        return context.board != reasoningPage.board
+    }
+    private var reasoningPage: BoardPage {
+        guard let held = heldHypothesis else { return progress.current }
+        var page = held.draft.page
+        if let projected = held.projected { page.board = projected }
+        page.boxes = held.draft.boxes
+        page.chains = held.draft.chains
+        return page
     }
     private var reasoningInput: CurrentReasoningInput {
-        let page = progress.current
+        let page = reasoningPage
         return CurrentReasoningInput(board: page.board, boxes: page.boxes.footprint, chains: page.chains,
             marks: page.marks, selection: Set(selectionCells), digits: hintDigits)
     }
@@ -113,11 +137,16 @@ final class NativeBoardModel: ObservableObject {
     var availableTechniqueLookupPending: Bool { namedCatalogue.pending }
     var techniqueLookupError: String? { namedCatalogue.error }
 
+    var feedbackReferencePath: NativeBoardProgressScore?
+    private var feedbackCurrentPath = [BoardTechniqueDeletion]()
+
     var solverConfig = NativeSolverConfig.standard {
         didSet {
             if oldValue != solverConfig {
+                feedbackCurrentPath.removeAll()
                 preparedHints.invalidate()
                 namedCatalogue.discardCachedBoard()
+                if inHeldHypothesis { cancelHypothesisConfirmation() }
                 closeHint()
                 if techniqueTab != .path { closeTechniqueChooser() }
                 scheduleHintPreparation()
@@ -134,11 +163,23 @@ final class NativeBoardModel: ObservableObject {
     private var reasoningSearchScope: NativeHintMatchInput?
     private var hintHasFocus = true
     private var readingOrigin: NativeHintRequests.Source?
+    private var readingAnnotations: NativeHintAnnotations?
     private var tabGroup: Int?
     var focusOnBoardReturn = false
     private var navigationAnchor = 40
+    private var preferredFilter: CandidateFilterFamily = .digits
+    private var filterHover: CandidateFilterAction?
+    private var filterKeyPress: (code: UInt16, action: CandidateFilterAction, at: Int)?
+    private var filterPreviewTimer: DispatchWorkItem?
+    private var filterPreviewAction: CandidateFilterAction?
+    private var showsFilterPreviewLabel = false
     private(set) var countFilters: Set<Int> = [] {
-        didSet { if countFilters != oldValue { viewChangedSinceTool = true } }
+        didSet {
+            if countFilters != oldValue {
+                preferredFilter = .counts
+                viewChangedSinceTool = true
+            }
+        }
     }
     private(set) var inverseFilter = false {
         didSet {
@@ -164,6 +205,7 @@ final class NativeBoardModel: ObservableObject {
     private(set) var hintDigits: UInt16 = 0 {
         didSet {
             if hintDigits != oldValue {
+                preferredFilter = .digits
                 viewChangedSinceTool = true
                 cancelPendingBoxHintIfFilterChanged()
                 invalidateReasoningSearch()
@@ -176,8 +218,11 @@ final class NativeBoardModel: ObservableObject {
         (hintRequestPending || reasoningSearchScope != nil) ? generalOptions.localized("正在查找步骤…") : nil
     }
     private var sourceIsCurrent: (() -> Bool)?
+    private var invalidChainRelations: Set<ChainToolRelation>?
     private var hoveredReference: Int?
+    private var hoveredHintStage: Int?
     private var wholeHint = false
+    private var pathHover: (owner: UUID, board: NativeBoardSnapshot, reference: NativeHintReference)?
     private(set) var problem: String?
     private(set) var writable = true
     var canEdit: Bool { writable && !reviewing }
@@ -208,6 +253,7 @@ final class NativeBoardModel: ObservableObject {
     private var lightPrimaryTools = Set<BoardTool>()
     private var paletteOwner: BoardTool { tool == .play ? .color : tool }
     var techniqueBoxGroup: Int { palettes[.boxes] ?? 0 }
+    var techniqueColorGroup: Int { palettes[.color] ?? 0 }
     var lightPrimary: Bool { lightPrimaryTools.contains(paletteOwner) }
     private var authoredLight: Bool? { lightPrimary ? true : nil }
     func swapPalette() {
@@ -226,7 +272,7 @@ final class NativeBoardModel: ObservableObject {
             lightPrimaryTools.insert(.ink)
             return
         }
-        guard tool == .play || tool == .color, !selectionCells.isEmpty else { return }
+        guard tool == .color, !selectionCells.isEmpty else { return }
         objectWillChange.send()
         finishPointer()
         let before = progress.current
@@ -238,9 +284,38 @@ final class NativeBoardModel: ObservableObject {
                 if previous != mark { marks.append(mark) }
             } else { marks.append(mark) }
         }
-        if replaceMarks(marks) { commitAnnotation(before) }
+        if replaceMarks(marks) {
+            toolKeyState?.used = true
+            commitAnnotation(before)
+        }
     }
     private var previewKeys: Set<String> = []
+    private var borrowedKeyPress: (tool: BoardTool, at: Int, used: Bool)?
+    var hasHeldPreview: Bool { !previewKeys.isEmpty }
+    var hasOptionPreview: Bool { previewKeys.contains("option") }
+    private var heldHypothesis: HeldHypothesisInteraction? {
+        didSet {
+            if oldValue !== heldHypothesis {
+                borrowedCatalogue.clear()
+                cancelReasoningSearch()
+            }
+        }
+    }
+    private var hypothesisConfirmation: BlockOperation?
+    var inHeldHypothesis: Bool { heldHypothesis != nil }
+    var interactionTool: BoardTool { heldHypothesis?.activeTool ?? tool }
+    var interactionColor: Int { heldDrawingColor ?? boxTransfer?.target ?? color }
+    var interactionDrag: BoardDrag? { heldHypothesis?.draft.drag ?? drag }
+    var editingInkDuringPreview: Bool {
+        tool == .ink && (previewKeys.contains("option") || previewKeys.contains("middle"))
+    }
+    var showingInkPreview: Bool { tool == .ink && !previewKeys.isEmpty && frozen == nil }
+    var inkPreviewStartCount: Int? {
+        guard showingInkPreview else { return nil }
+        var page = progress.current
+        let count = projectInk(&page, previewing: true)?.alternativeStarts.count ?? 0
+        return count > 1 ? count : nil
+    }
     private var wheelTime: Int?
     private var wheelAmount = 0.0
     private var wheelConsumed = false
@@ -270,23 +345,111 @@ final class NativeBoardModel: ObservableObject {
     private var active: BoardPress?
     private var pending: (press: BoardPress, before: BoardProgress)?
     private enum Pair { case none, same, cross }
+    private enum MarkEraseScope {
+        case all, cells, candidates
+
+        func includes(_ mark: BoardMark) -> Bool {
+            switch self {
+            case .all: return true
+            case .cells: return mark.digit == 0
+            case .candidates: return mark.digit != 0
+            }
+        }
+
+        var guidance: String {
+            switch self {
+            case .all: return "拖拽以擦除框内标色"
+            case .cells: return "拖拽以擦除整格标色"
+            case .candidates: return "拖拽以擦除候选标色"
+            }
+        }
+    }
+    private var markEraseScope: MarkEraseScope {
+        guard active?.button == .right else { return .all }
+        return pair == .same ? .candidates : .cells
+    }
     private var pair = Pair.none
     private var moved = false
     private let operationSounds = NativeOperationSounds()
     var didPlayOperationSound: ((NativeOperationSound) -> Void)?
-    var didFinishPointerGesture: ((BoardPointerFeedback) -> Void)?
-    var didCommitBoardDigits: ((NativeBoardSnapshot, [UInt16]) -> Void)?
+    var didCommitBoardDigits: ((NativeBoardSnapshot, [UInt16], BoardFeedbackSource) -> Void)?
+    var verifiedPlaySolution: [UInt8]? { inkUniqueness.solution }
     var trackingInkPointer: Bool { tool == .ink && active != nil }
-    var pointerDragFeedback: BoardPointerFeedback? {
-        if let press = active, moved, drag != nil {
-            return BoardPointerFeedback(button: press.button,
-                                        isDouble: pair != .none, isDrag: true)
+    func boardCursor(at point: CGPoint, geometry: BoardGeometry, modifiers flags: BoardModifiers = []) -> BoardCursorPresentation {
+        if heldReturnPending { return .init(body: .arrow) }
+        if let held = heldHypothesis, geometry.bounds.contains(point) {
+            let badge: BoardCursorPresentation.Badge
+            switch held.activeTool {
+            case .boxes: badge = .box
+            case .chain: badge = .chain(strong: held.draft.chains.nextStrong)
+            case .ink: badge = .ink
+            default: return .init(body: .arrow)
+            }
+            return .init(body: .crosshair, badge: badge, tint: visual.colors["coloringColors"]?[held.draft.color(for: held.activeTool) * 2])
         }
-        if let press = playMouse.press, playMouse.moved {
-            return BoardPointerFeedback(button: press.button,
-                                        isDouble: playMouse.secondPress, isDrag: true)
+        guard canEdit, frozen == nil, previewKeys.isEmpty || editingInkDuringPreview, geometry.bounds.contains(point)
+        else { return .init(body: .arrow) }
+        let press = tool == .play ? playMouse.press : active
+        if press == nil, geometry.coordinate(at: point) != nil { return .init(body: .hand) }
+        let modifiers = press?.modifiers ?? flags
+        let erasing = press?.erases ?? modifiers.contains(.control)
+        let precise = tool == .chain && chainSession.endpoint != nil && modifiers != .command
+        let removing = drag == nil && precise ? chainSession.deleting : erasing
+        let body = cursorBody(at: press?.point ?? point, geometry: geometry, press: press,
+                              modifiers: modifiers, erasing: erasing, precise: precise)
+        let badge: BoardCursorPresentation.Badge
+        switch tool {
+        case .play: return .init(body: body)
+        case .color: badge = .bucket
+        case .ink: badge = .ink
+        case .chain: badge = .chain(strong: progress.current.chains.nextStrong)
+        case .boxes: badge = .box
         }
-        return nil
+        if body == .hidden { return .init(body: body) }
+        let group = removing ? (groupOnPress ?? color) : color
+        let light = (tool == .color || tool == .ink) && authoredLight == true
+        let tint = visual.colors["coloringColors"]?[group * 2 + (light ? 1 : 0)]
+        return .init(body: body, badge: badge, tint: tint)
+    }
+
+    private func cursorBody(at point: CGPoint, geometry: BoardGeometry, press: BoardPress?, modifiers: BoardModifiers,
+                            erasing: Bool, precise: Bool) -> BoardCursorPresentation.Body {
+        if let drag {
+            // An ellipse or the eraser's radius is already drawn under the pointer by the board.
+            if tool == .ink && drag.rectangle != erasing { return .hidden }
+            if drag.rectangle { return .crosshair }
+            if tool == .ink { return .pencil }
+        }
+        let board = progress.current.board
+        let visible = geometry.visibleDigit(at: point, board: board)
+        let cell = geometry.cell(at: point)
+        switch tool {
+        case .play:
+            guard !playMouse.moved, press?.button != .right, !modifiers.contains(.command),
+                  let cell, board.values[cell] == 0, let digit = geometry.digitSlot(at: point),
+                  mouseOptions.displayedMask(board, at: cell) & NativeBoardSnapshot.bit(UInt8(digit)) != 0
+            else { return .arrow }
+        case .color:
+            guard !erasing, !modifiers.contains(.command), !modifiers.contains(.option), visible != nil
+            else { return .arrow }
+        case .ink:
+            if erasing { return .arrow }
+            if modifiers.contains(.shift) { return .ellipse }
+            if modifiers.contains(.command) || visible == nil { return .pencil }
+        case .chain:
+            if erasing && chainSession.endpoint == nil {
+                guard press != nil else { return .arrow }
+                let current = progress.current.chains
+                let chains = pair == .none ? current : (pending?.before.current.chains ?? current)
+                return chains.canBacktrack(deleteGroup: groupOnPress ?? heldGroup) ? .trash : .arrow
+            }
+            guard let cell, let digit = visible else { return .arrow }
+            let chains = progress.current.chains
+            if !precise, modifiers != .command, let active = chains.active, !chains.paths[active].closed,
+               chains.paths[active].nodes.last?.atoms == [cell * 10 + digit] { return .arrow }
+        case .boxes: return .arrow
+        }
+        return .candidate
     }
     private(set) var operationMessage: String?
     private(set) var operationMessageID = "native-board-operation-message"
@@ -341,7 +504,8 @@ final class NativeBoardModel: ObservableObject {
     ) {
         let prepared = NativePreparedHints()
         preparedHints = prepared
-        namedCatalogue = NativeTechniqueCatalogue(queue: hintQueue, prepared: prepared)
+        ordinaryCatalogue = NativeTechniqueCatalogue(queue: hintQueue, prepared: prepared)
+        borrowedCatalogue = NativeTechniqueCatalogue(queue: hintQueue, prepared: prepared)
         hintRequests = NativeHintRequests(queue: hintQueue)
         reasoningRequests = NativeHintRequests(queue: hintQueue)
         store = NativeBoardStore(directory: directory, legacyRoot: legacyRoot)
@@ -383,6 +547,11 @@ final class NativeBoardModel: ObservableObject {
         return true
     }
 
+    private(set) var boxTransfer: BoxTransfer?
+    private var transferRequest: UUID?
+    private var recentBoxLink: (board: NativeBoardSnapshot, ink: InkToolState, record: InkLinkRecord)?
+    private var pendingInkTransfer: InkLinkRecord?
+    private let transferUniqueness = InkUniqueness()
     private let inkUniqueness = InkUniqueness()
     private func inkUnique(_ page: BoardPage) -> Bool {
         inkUniqueness.evidence(for: page.board, ink: page.ink) { [weak self] in self?.receivedSolution() }
@@ -401,17 +570,296 @@ final class NativeBoardModel: ObservableObject {
         }
     }
 
+    private var inkStartMergeInput: InkStartMerge.Input? {
+        guard canEdit, !reviewing, frozen == nil, tool == .ink, !inHeldHypothesis, !choosingTechnique,
+              active == nil, pending == nil, previewKeys.isEmpty, transcription == nil,
+              progress.current.ink.strokes.contains(where: { $0.start && $0.kind == .circle }) else { return nil }
+        let page = progress.current
+        let proof = reading.flatMap { current in
+            current.isFinal && current.source == page.board && sourceIsCurrent?() == true ? current.step.logical : nil
+        }
+        return InkStartMerge.Input(board: page.board, ink: page.ink, destination: color, proof: proof)
+    }
+
+    private var inkStartMergeCache: (input: InkStartMerge.Input, offers: [InkStartMerge.Offer])?
+    private var inkStartMergeWork: BlockOperation?
+
+    var inkStartMergeOffers: [InkStartMerge.Offer] {
+        guard let input = inkStartMergeInput else { return [] }
+        if let cache = inkStartMergeCache, cache.input == input { return cache.offers }
+        inkStartMergeWork?.cancel()
+        inkStartMergeCache = (input, [])
+        let work = BlockOperation()
+        work.addExecutionBlock { [weak self, weak work] in
+            let offers = InkStartMerge.offers(for: input, cancelled: { work?.isCancelled != false })
+            DispatchQueue.main.async { [weak self, weak work] in
+                guard let self, let work, self.inkStartMergeWork === work, !work.isCancelled else { return }
+                if self.inkStartMergeInput == input, !offers.isEmpty { self.objectWillChange.send() }
+                self.inkStartMergeCache = (input, offers)
+                self.inkStartMergeWork = nil
+            }
+        }
+        inkStartMergeWork = work
+        DispatchQueue.global(qos: .userInitiated).async { work.start() }
+        return []
+    }
+
+    func inkStartMergeExplanation(_ offer: InkStartMerge.Offer) -> String {
+        guard let input = inkStartMergeInput else { return "" }
+        let explanation = InkStartMerge.explanation(offer, for: input)
+        return offer.usesNativeProof ? explanation + "\n依据包含当前的原生提示。" : explanation
+    }
+
+    @discardableResult
+    func adoptInkStartMerge(_ offer: InkStartMerge.Offer) -> Bool {
+        guard let input = inkStartMergeInput, let cache = inkStartMergeCache,
+              cache.input == input, cache.offers.contains(offer) else { return false }
+        let page = progress.current
+        var explanation = InkStartMerge.explanation(offer, for: input)
+        var nativeDiagram: BoardAnswerDiagram?
+        if offer.usesNativeProof, let reading {
+            explanation += "\n" + reading.stages.map(\.text).joined(separator: "\n")
+            nativeDiagram = reading.answerDiagram
+        }
+        let next = InkStartMerge.adopted(offer, in: page.ink, destination: color,
+                                        width: Self.widths[inkWidth], light: authoredLight)
+        objectWillChange.send()
+        return commitInkAnswer(.init(ink: next, board: page.board, step: nil, stage: nil), from: page,
+                               explanation: explanation, nativeDiagram: nativeDiagram)
+    }
+
+    var reusableInkLinks: [InkLinkRecord] {
+        guard !recorder.document.completed else { return [] }
+        let board = progress.current.board
+        return (progress.extra?.inkLinkRecords ?? []).filter { $0.reusable && $0.basis.hasLiveEndpoints(on: board) }
+    }
+
+    private var pendingMergedInkLink: InkLinkRecord?
+
+    private var mergedInkLinkBasis: InkLinkBasis? {
+        let page = progress.current
+        let strokes = page.ink.strokes.filter { $0.group == color }
+        let starts = strokes.filter { $0.start && !$0.witness }
+        let atoms = starts.compactMap(HypothesisFact.init).map(\.atom).sorted()
+        guard starts.count == 2, atoms.count == 2, atoms[0] != atoms[1],
+              starts.allSatisfy({ $0.kind == .circle && $0.ownsProof == true }),
+              page.ink.proofs[color]?.isEmpty == false else { return nil }
+        guard let basis = InkLinkBasis.collect(in: InkToolState(strokes: strokes), on: page.board).first(where: {
+            $0.rule == .circleStarts && $0.left == [atoms[0]] && $0.right == [atoms[1]]
+        }),
+              !reusableInkLinks.contains(where: { $0.basis.relation == basis.relation && !$0.needsReview(on: page.board) })
+        else { return nil }
+        return basis
+    }
+
+    var mergedInkLinkPreview: InkLinkRecord? {
+        guard canEdit, !reviewing, !choosingTechnique, !recorder.document.completed, tool == .ink, frozen == nil,
+              heldHypothesis == nil, previewKeys.isEmpty, let record = pendingMergedInkLink,
+              record.board == progress.current.board, record.basis == mergedInkLinkBasis,
+              record.archive == InkLinkRecord.archivedStrokes(for: record.basis, in: progress.current.ink)
+        else { return nil }
+        return record
+    }
+
+    private func saveMergedInkLink(_ record: InkLinkRecord) {
+        guard commitInkLinks([record], chains: nil) else { return }
+        pendingMergedInkLink = nil
+        showOperationMessage("已保存强关系，可在自由链使用")
+    }
+
+    var chainInkSources: [InkLinkRecord] {
+        let ids = Set(progress.current.chains.paths.flatMap(\.edges).compactMap { $0.inkOrigin?.recordID })
+        return (progress.extra?.inkLinkRecords ?? []).filter { ids.contains($0.id) }
+    }
+
+    private(set) var inspectedInkLink: InkLinkRecord?
+
+    func inspectInkLink(_ record: InkLinkRecord?) {
+        objectWillChange.send()
+        inspectedInkLink = record
+    }
+
+    func dismissInkLinkReview() {
+        objectWillChange.send()
+        if let held = heldHypothesis {
+            held.draft.dismissInkLinkReview()
+            inspectedInkLink = nil
+            return
+        }
+        chainSession.reset()
+        inspectedInkLink = nil
+    }
+
+    @discardableResult
+    func confirmInkLink(_ record: InkLinkRecord) -> Bool {
+        if let held = heldHypothesis {
+            guard !heldReturnPending, let board = held.draft.page.hypothesisBoard(group: held.draft.group) else { return false }
+            objectWillChange.send()
+            return held.draft.confirmInkLink(record, board: board)
+        }
+        guard tool == .chain, canEdit, frozen == nil, !recorder.document.completed else { return false }
+        finishPointer()
+        let page = progress.current
+        guard let target = chainSession.reviewedTarget,
+              chainSession.isCurrentReview(record, board: page.board, chains: page.chains),
+              (record.reusable ? reusableInkLinks.contains(record) :
+               InkLinkBasis.collect(in: page.ink, on: page.board, from: record.basis.left).contains(record.basis)) else {
+            dismissInkLinkReview()
+            showOperationFeedback("盘面或依据已改变，请重新选择链边。", sound: .unavailable)
+            return false
+        }
+        var chains = page.chains
+        chains.append(target, group: color, inkOrigin: .init(recordID: record.id, confirmedBoard: page.board))
+        guard chains != page.chains else { return false }
+        guard commitInkLinks([record], chains: chains) else { return false }
+        dismissInkLinkReview()
+        showOperationMessage("已接入\(record.basis.title)")
+        return true
+    }
+
+    private func commitInkLinks(_ additions: [InkLinkRecord], chains: ChainToolState?, evidence: [NativeReplayFrame] = []) -> Bool {
+        guard !additions.isEmpty else { return false }
+        let previous = progress
+        let previousRecording = recorder!
+        let wasDirty = dirty
+        let connected = chains != nil
+        let title = connected ? "接入涂鸦关系" : "记录涂鸦关系"
+        func explain(_ record: InkLinkRecord) -> String {
+            [record.basis.endpoints, record.basis.branchAssumptions, record.proofDescription].joined(separator: "\n")
+        }
+        let explanation = additions.map(explain).joined(separator: "\n\n")
+        do {
+            var frames = evidence
+            for record in additions {
+                let picture = record.sourceFrame(visual: visual, general: generalOptions)
+                var proof = try NativeReplayFrame.capture(picture, kind: "proof", label: title, text: explain(record), freeze: true)
+                proof.phase = "evidence"
+                // The proof image shows the archived source; the editable replay
+                // position remains the board on which recording was confirmed.
+                proof.page = previous.current
+                proof.branchPage = previous.current
+                frames.append(proof)
+            }
+            var result = previous.current
+            if let chains { result.chains = chains }
+            let rendered = BoardFrame(page: result, visual: visual, general: generalOptions,
+                                      activeTool: connected ? .chain : .ink, palette: color)
+            let resultPNG = try BoardPainter.png(rendered)
+
+            objectWillChange.send()
+            var context = progress.extra ?? NativeGameContext()
+            var records = context.inkLinkRecords ?? []
+            let existing = Set(records.map(\.id))
+            records.append(contentsOf: additions.filter { !existing.contains($0.id) })
+            context.inkLinkRecords = records
+            progress.extra = context
+            progress.current = result
+            if connected { progress.chainHistory.record(previous.current.chains) }
+            proofFrames = frames
+            appliedPreview = (resultPNG, explanation)
+            actionLabel = title
+            dirty = true
+            try save()
+            if connected {
+                invalidateHintSourceIfNeeded()
+                timeline.observe(progress.current, proof: reading?.id)
+                scheduleHintPreparation()
+            }
+            return true
+        } catch {
+            progress = previous
+            recorder = previousRecording
+            proofFrames = []
+            appliedPreview = nil
+            actionLabel = nil
+            dirty = wasDirty
+            problem = error.localizedDescription
+            return false
+        }
+    }
+
+    private struct InkRenderBasis: Equatable {
+        let board: NativeBoardSnapshot
+        let group: Int
+        let marks: [InkStroke]
+        let unique: Bool
+    }
+    private var inkRenderCache: (basis: InkRenderBasis, styled: [InkStroke]?, projection: InkPreviewProjection?)?
+
+    private func projectInk(_ page: inout BoardPage, previewing: Bool) -> InkPreviewProjection? {
+        // Freehand paths and their erased fragments affect paint, not candidate inference.
+        let marks = page.ink.strokes.filter { $0.cell != nil }
+        guard !marks.isEmpty else { return previewing ? InkPreviewProjection() : nil }
+        let basis = InkRenderBasis(board: page.board, group: color, marks: marks, unique: inkUnique(page))
+        if inkRenderCache?.basis != basis {
+            let displayed = InkReasoning.display(.init(strokes: marks), group: color, board: page.board, unique: basis.unique).strokes
+            inkRenderCache = (basis, displayed == marks ? nil : displayed, nil)
+        }
+        if previewing && inkRenderCache?.projection == nil {
+            inkRenderCache?.projection = InkReasoning.previewProjection(state: .init(strokes: marks), group: color,
+                                                                        board: page.board, unique: basis.unique)
+        }
+        if let styled = inkRenderCache?.styled {
+            var index = 0
+            for i in page.ink.strokes.indices where page.ink.strokes[i].cell != nil {
+                page.ink.strokes[i] = styled[index]
+                index += 1
+            }
+            page.ink.strokes.append(contentsOf: styled.dropFirst(index))
+        }
+        return previewing ? inkRenderCache?.projection : nil
+    }
+
+    private struct ChainPreviewInput: Equatable {
+        let board: NativeBoardSnapshot
+        let chains: ChainToolState
+        let boxes: BoxToolState
+        let ink: InkToolState
+        let recorded: [InkLinkRecord]
+    }
+
+    private typealias ChainPreview = (relations: [ChainToolNode: Int], inkTargets: Set<[Int]>)
+    private var lastChainPreview: (input: ChainPreviewInput, result: ChainPreview)?
+
+    private func drawingBoard(_ page: BoardPage) -> NativeBoardSnapshot {
+        guard tool == .chain, let premise = page.chains.displayedPremise,
+              let branch = premise.page(on: page.board).hypothesisBoard(group: premise.group) else { return page.board }
+        return branch
+    }
+
+    private func chainPreview(in page: BoardPage, ink: InkToolState = .init(), records: [InkLinkRecord]) -> ChainPreview {
+        let input = ChainPreviewInput(board: page.board, chains: page.chains, boxes: page.boxes,
+                                      ink: ink, recorded: records)
+        if let lastChainPreview, lastChainPreview.input == input { return lastChainPreview.result }
+        let relations = input.chains.previewRelations(board: input.board, boxes: input.boxes,
+                                                      ink: input.ink, recorded: input.recorded)
+        var inkTargets = Set<[Int]>()
+        if !relations.isEmpty && input.chains.previewTail(on: input.board) != nil && (!input.ink.strokes.isEmpty || !input.recorded.isEmpty) {
+            let ordinary = input.chains.previewRelations(board: input.board, boxes: input.boxes)
+            let strength = input.chains.nextStrong ? 3 : 1
+            let ordinaryTargets = Set(ordinary.lazy.filter { $0.value == 2 || $0.value == strength }.map { $0.key.atoms })
+            for (node, relation) in relations where relation == 2 || relation == strength {
+                if !ordinaryTargets.contains(node.atoms) { inkTargets.insert(node.atoms) }
+            }
+        }
+        let result = (relations, inkTargets)
+        lastChainPreview = (input, result)
+        return result
+    }
+
     var frame: BoardFrame {
         if let frozen = frozen { return frozen }
-        let refs = reading?.current.references ?? []
-        let index = hoveredReference ?? (hint.visible ? hint.index : nil)
-        var preview =
-            index.flatMap { refs.indices.contains($0) ? [refs[$0]] : nil }
-            ?? (wholeHint ? reading?.wholeReferences ?? [] : [])
+        let index = hoveredReference ?? (wholeHint ? nil : hint.previewIndex)
+        let refs = reading.map { $0.stages[hoveredHintStage ?? $0.index].references } ?? []
+        var preview = index.flatMap { refs.indices.contains($0) ? [refs[$0]] : nil } ?? []
+        if wholeHint { preview = hoveredHintStage == nil ? reading?.wholeReferences ?? [] : refs }
         if choosingTechnique {
             // A hidden or invalid catalogue preview must also hide any older reading's overlay.
             preview = []
-            if let cells = namedCatalogue.previewCells, namedCatalogue.source == progress.current.board, !staleReasoning {
+            if showingSolutionPath, let hover = pathHover, hover.board == progress.current.board {
+                preview = [hover.reference]
+            } else if !showingSolutionPath, let cells = namedCatalogue.previewCells,
+                      namedCatalogue.source == progress.current.board, !staleReasoning {
                 preview = cells.map { .cell($0) }
             }
         }
@@ -427,6 +875,7 @@ final class NativeBoardModel: ObservableObject {
             preview += cells.map { .cell($0, digits: 0) }
         }
         var page = progress.current
+        if tool == .chain && heldHypothesis == nil { page.board = drawingBoard(page) }
         var erasedInk: InkToolState?
         if trackingInkPointer, let press = active, let drag = drag, let geometry = lastGeometry {
             if press.erases {
@@ -441,34 +890,85 @@ final class NativeBoardModel: ObservableObject {
             in: page.ink, tool: tool, inkGroup: palettes[.ink] ?? 0,
             optionOrMiddle: !previewKeys.isDisjoint(with: ["option", "middle"]),
             displayingStep: reading?.isFinal == true)
-        let projection =
-            tool == .ink && !previewKeys.isEmpty
-            ? InkReasoning.previewProjection(state: page.ink, group: color, board: page.board, unique: inkUnique(page))
-            : nil
-        if tool == .ink {
-            page.ink = InkReasoning.display(page.ink, group: color, board: page.board, unique: inkUnique(page))
-        }
-        let targets =
-            previewKeys.isEmpty || tool != .chain
-            ? [:] : page.chains.previewRelations(board: page.board, boxes: page.boxes, ink: page.ink)
+        let projection = tool == .ink ? projectInk(&page, previewing: showingInkPreview) : nil
+        let showingLinks = !previewKeys.isEmpty && tool == .chain
+        let links: ChainPreview = showingLinks ? chainPreview(in: page, records: reusableInkLinks) : ([:], [])
         var answer = reading.flatMap { current in
-            !choosingTechnique && current.isFinal && current.source == page.board && sourceIsCurrent?() == true
+            !choosingTechnique && current.isFinal && current.source == (tool == .chain ? progress.current.board : page.board) && sourceIsCurrent?() == true
                 ? current.answerDiagram : nil
         }
         answer?.isBoxProof = readingOrigin == .boxes
+        let boxStart = tool == .boxes && !hasHeldPreview ? boxTransfer?.selected : nil
+        var boxBaseAtoms = Set<Int>()
+        if tool == .boxes && heldHypothesis == nil {
+            boxBaseAtoms = BoxStartExtraction.rectangleBaseAtoms(cells: page.boxes.groups[color],
+                marks: page.boxes.candidateMarks[color], board: page.board)
+        }
+        if boxStart != nil {
+            preview = []
+            answer = nil
+        }
+        let diagrams = preview.compactMap(\.diagram)
+        let illustration = diagrams.isEmpty ? nil : BoardAnswerDiagram(combining: diagrams)
         return BoardFrame(
             page: page, selected: selected, reference: index, selectionCells: selectionCells, visual: visual, general: generalOptions, hideSelection: hideSelection,
             showCandidates: mouseOptions.showCandidates || revealAllCandidates, revealCandidatesInSelection: revealActiveCandidates, solution: mouseOptions.showDeviations ? inkUniqueness.solution : nil,
             preview: preview, digitFilter: hintDigits, countFilters: countFilters, inverseFilter: inverseFilter,
+            filterPriority: preferredFilter,
             filterAnyDigit: mouseOptions.useOrInsteadOfAndForFilter, onlySmallFilters: mouseOptions.onlySmallFilters,
             highlightingGivens: mouseOptions.highlightingGivens, reviewBoard: reviewKeyHeld || reviewHoverHeld ? lastBoardBefore : nil,
             previewTool: previewKeys.isEmpty ? nil : tool, activeTool: tool, erasing: active?.erases == true,
             palette: color,
-            chainRelations: targets, preciseEndpoint: chainSession.endpoint, chainSinglePreview: commandDown,
-            later: timeline.later, erasedInk: erasedInk, inkProjection: projection, inkSources: sources, answerDiagram: answer)
+            chainRelations: links.relations, inkChainTargets: links.inkTargets,
+            invalidChainRelations: tool == .chain && !choosingTechnique && sourceIsCurrent?() == true ? invalidChainRelations ?? [] : [],
+            preciseEndpoint: chainSession.endpoint, chainSinglePreview: commandDown,
+            later: timeline.later, erasedInk: erasedInk, inkProjection: projection,
+            editableInkPreview: editingInkDuringPreview, inkSources: sources,
+            boxBaseAtoms: boxBaseAtoms, boxStartPreview: boxStart, answerDiagram: answer, hintIllustration: illustration)
     }
+    @discardableResult
+    func commitHypothesisStarter(_ stroke: InkStroke, origin: BoardTool) -> Bool {
+        guard canEdit, frozen == nil, origin != .play else { return false }
+        let before = progress.current.ink
+        var after = before
+        after.strokes.removeAll { $0.hypothesisDerived == true }
+        guard InkReasoning.toggleMark(stroke, in: &after, board: progress.current.board, enteringStart: true) else { return false }
+        progress.prepareIndependentInkHistory()
+        after.renewChangedStarts(from: before, through: progress.hypothesisSequence ?? 0)
+        commitHypothesisEdit(.ink(InkHistoryPatch(before, after)), origin: origin)
+        return true
+    }
+
+    @discardableResult
+    func commitHypothesisDeduction(_ prepared: HypothesisBatch, from page: BoardPage, origin: BoardTool) -> Bool {
+        guard canEdit, frozen == nil, origin != .play, progress.current == page, prepared.board == page.board else { return false }
+        if page.activeHypothesisBatches(group: prepared.group).contains(where: { prior in
+            prior.group == prepared.group && prior.starts == prepared.starts && prior.source == prepared.source &&
+                prior.board == prepared.board && prior.supports.count == prepared.supports.count &&
+                prepared.supports.allSatisfy(prior.supports.contains)
+        }) { return false }
+        progress.prepareIndependentInkHistory()
+        var batch = prepared
+        batch.sequence = progress.latestHypothesisSequence + 1
+        progress.hypothesisSequence = batch.sequence
+        batch.width = Self.widths[inkWidth]
+        batch.light = lightPrimaryTools.contains(.ink) ? true : nil
+        commitHypothesisEdit(.batch(batch), origin: origin)
+        return true
+    }
+
+    private func commitHypothesisEdit(_ edit: HypothesisEdit, origin: BoardTool) {
+        objectWillChange.send()
+        progress.recordHypothesis(edit, origin: origin)
+        timeline.observe(progress.current, proof: reading?.id)
+        invalidateHintSourceIfNeeded()
+        dirty = true
+        autosave()
+    }
+
     private func historyAvailable(redo: Bool) -> Bool {
         guard canEdit, frozen == nil else { return false }
+        if let available = heldDraftHistoryAvailable(redo: redo) { return available }
         switch tool {
         case .play: return !(redo ? progress.boardRedo : progress.boardUndo).isEmpty
         case .color: return !(redo ? progress.markRedo : progress.markUndo).isEmpty
@@ -501,7 +1001,8 @@ final class NativeBoardModel: ObservableObject {
             // The completed attempt is sealed. An undo starts an independent continuation.
             let archived = try replayLibrary.put(recorder.document, named: "已完成的作答")
             let source = recorder.document
-            recorder = NativeReplayRecorder(initial: after, nowNanos: Self.nanos, wallMillis: Self.wall)
+            progress.discardInkLinkRecords()
+            recorder = NativeReplayRecorder(initial: progress.current, nowNanos: Self.nanos, wallMillis: Self.wall)
             recorder.document.sourceReplayID = source.id
             recorder.document.sourceArchiveSHA256 = archived.id
             recorder.document.sourceFrameIndex = source.frames.count - 1
@@ -525,10 +1026,12 @@ final class NativeBoardModel: ObservableObject {
         } else { end.phase = "applied" }
         end.previewPNG = appliedPreview?.image
         end.text = appliedPreview?.text ?? ""
+        end.branchProofs = proofFrames.last?.branchProofs
         end.branchPage = after
         guard recorder.capture(proofFrames + [end], nowNanos: Self.nanos, wallMillis: Self.wall) else {
             throw BoardFileError.invalid
         }
+        if recorder.document.completed { progress.discardInkLinkRecords() }
         proofFrames.removeAll()
         appliedPreview = nil
     }
@@ -599,17 +1102,20 @@ final class NativeBoardModel: ObservableObject {
         var page = historical.branchPage ?? BoardPage(board: historical.board)
         if document.format == .native {
             page.ink.proofs.removeAll()
-            page.ink.consumedGroups.removeAll()
             page.ink.strokes.removeAll { $0.ownsProof == true }
+            let conditionalGroups = Set((page.hypothesisBatches ?? []).map(\.group))
+            page.ink.consumedGroups = conditionalGroups.intersection(page.ink.strokes.filter(\.start).map(\.group))
             for i in page.ink.strokes.indices {
                 page.ink.strokes[i].outlined = false
                 page.ink.strokes[i].outlineSources.removeAll()
                 page.ink.strokes[i].ownsProof = false
             }
+            page.chains.removeRecordedInkEdges()
             page.chains.finish()
         }
+        try BoardProgress(current: page).validate()
+        page.refreshHypothesisInk()
         let next = BoardProgress(current: page)
-        try next.validate()
         let start = Self.nanos
         var fresh = NativeReplayRecorder(initial: page, nowNanos: start, wallMillis: Self.wall)
         fresh.setPaused("viewer", true, nowNanos: start)
@@ -625,8 +1131,11 @@ final class NativeBoardModel: ObservableObject {
     }
 
     /// Decode and validate all external input before atomically replacing the active attempt.
-    func installGame(_ game: BoardProgress, elapsed: Int64 = 0, origin: NativeReplayDocument? = nil) throws {
+    func installGame(_ incoming: BoardProgress, elapsed: Int64 = 0, origin: NativeReplayDocument? = nil) throws {
+        var game = incoming
+        game.discardInkLinkRecords()
         try game.validate()
+        game.current.refreshHypothesisInk()
         if writable {
             finishPointer()
             try save()
@@ -658,11 +1167,19 @@ final class NativeBoardModel: ObservableObject {
     /// Installing a different durable position invalidates timers, double-click rollback,
     /// wheel accumulation and transient editor sessions that refer to its predecessor.
     private func showGame(_ game: BoardProgress, recorder next: NativeReplayRecorder) {
+        transferRequest = nil
+        pendingInkTransfer = nil
+        recentBoxLink = nil
+        boxTransfer = nil
+        feedbackCurrentPath.removeAll()
         preparedHints.invalidate()
         namedCatalogue.discardCachedBoard()
         objectWillChange.send()
         progress = game
+        progress.current.refreshHypothesisInk()
         recorder = next
+        pendingMergedInkLink = nil
+        inspectedInkLink = nil
         writable = true
         dirty = false
         problem = nil
@@ -753,11 +1270,13 @@ final class NativeBoardModel: ObservableObject {
         finishPointer()
         try save()
         var target = saved
+        target.current.refreshHypothesisInk()
         target.extra = progress.extra
         target.extra?.activeCell = selected
         let previous = recorder.document
         var resumed = recorder!
         if previous.completed, previous.frames.last?.board != board {
+            target.discardInkLinkRecords()
             resumed = NativeReplayRecorder(initial: target.current, nowNanos: Self.nanos, wallMillis: Self.wall)
             resumed.document.sourceReplayID = previous.id
             resumed.document.sourceFrameIndex = previous.frames.count - 1
@@ -828,7 +1347,7 @@ final class NativeBoardModel: ObservableObject {
     }
 
     func playOperationSound(_ sound: NativeOperationSound) {
-        guard mouseOptions.operationSoundsEnabled else { return }
+        guard mouseOptions.operationSoundsEnabled, !generalOptions.purePlayMode || !sound.isPlayCue else { return }
         if let handler = didPlayOperationSound { handler(sound) }
         else { operationSounds.play(sound) }
     }
@@ -881,6 +1400,8 @@ final class NativeBoardModel: ObservableObject {
     /// A lone first release is a real edit. Between the two presses of a
     /// same-target double, focus loss discards the uncommitted replacement.
     func finishPointer() {
+        heldHypothesis?.draft.cancelGesture()
+        heldHypothesis?.startPress = nil
         playMouse = NativePlayMouse()
         if pair == .same && active != nil { restoreSingle() } else { finalizeSingle() }
         active = nil
@@ -898,10 +1419,13 @@ final class NativeBoardModel: ObservableObject {
         hint.setPaused(!gained, now: now)
         if !gained {
             hoveredReference = nil
+            hoveredHintStage = nil
             wholeHint = false
+            pathHover = nil
             finishPointer()
-            if let prior = endingBorrow ?? toolKeyState?.previous { chooseTool(prior) }
-            resetKeys()
+            if inHeldHypothesis { requestHeldReturn() }
+            else if let prior = endingBorrow ?? toolKeyState?.previous { chooseTool(prior) }
+            resetKeys(keepingReturnQuestion: heldReturnPending)
             chainSession.reset()
             autosave()
         }
@@ -910,7 +1434,25 @@ final class NativeBoardModel: ObservableObject {
     }
 
     func escape() {
+        if heldReturnPending { resolveHeldReturn(convert: false); return }
+        if inHeldHypothesis { requestHeldReturn(); return }
+        if pendingMergedInkLink != nil {
+            objectWillChange.send()
+            pendingMergedInkLink = nil
+            return
+        }
+        if boxTransfer != nil || transferRequest != nil || pendingInkTransfer != nil {
+            pendingInkTransfer = nil
+            objectWillChange.send(); boxTransfer = nil; transferRequest = nil
+            clearOperationMessage(identifier: "native-board-operation-message"); return
+        }
+        cancelHypothesisConfirmation()
+        if cancelFilterPreview() { return }
         objectWillChange.send()
+        if inspectedInkLink != nil || !chainSession.inkReview.isEmpty {
+            dismissInkLinkReview()
+            return
+        }
         if frozen != nil {
             frozen = nil
             return
@@ -933,8 +1475,8 @@ final class NativeBoardModel: ObservableObject {
         }
         if transcription != nil { cancelChainTranscription(); return }
         if reasoningSearchScope != nil { cancelReasoningSearch(); return }
-        if visibleReading != nil || hintRequestPending {
-            closeHint()
+        if visibleReading != nil || hintRequestPending || (tool == .chain && invalidChainRelations?.isEmpty == false) {
+            resetHint(keepingTechniqueCatalogue: choosingTechnique)
             return
         }
         if chainSession.endpoint != nil || !chainSession.choices.isEmpty {
@@ -982,14 +1524,27 @@ final class NativeBoardModel: ObservableObject {
     }
 
     func chooseTool(_ next: BoardTool) {
+        if heldReturnPending { return }
+        if hasHeldPreview && [.ink, .chain].contains(tool) && [.ink, .boxes, .chain].contains(next) {
+            _ = selectBorrowedTool(next)
+            return
+        }
+        if inHeldHypothesis { requestHeldReturn(); return }
+        showingAnnotationChoices = false
+        transferRequest = nil
+        pendingInkTransfer = nil
+        recentBoxLink = nil
+        boxTransfer = nil
         objectWillChange.send()
         finishPointer()
         autosave()
         if tool != next {
+            pendingMergedInkLink = nil
             if reading?.step.technique == .userInk { closeHint() }
             if next != .ink { cancelChainTranscription() }
             if hintRequests.source == .tabBoxes || hintRequests.source == .tabDigits || hintRequests.source == .tabChain { closeHint() }
             chainSession.reset()
+            inspectedInkLink = nil
             resetKeys()
         }
         let changed = tool != next
@@ -1001,11 +1556,25 @@ final class NativeBoardModel: ObservableObject {
 
     func chooseColor(_ next: Int) {
         guard (0..<6).contains(next) else { return }
+        if inHeldHypothesis {
+            if !heldReturnPending { chooseHeldColor(next) }
+            return
+        }
+        if boxTransfer != nil {
+            objectWillChange.send()
+            boxTransfer?.target = next
+            boxTransfer?.replaces = false
+            describeBoxTransfer()
+            return
+        }
+        transferRequest = nil
         objectWillChange.send()
         finishPointer()
         autosave()
         let changed = color != next
         if changed {
+            pendingMergedInkLink = nil
+            if tool == .chain { chainSession.reset() }
             if reading?.step.technique == .userInk { closeHint() }
             transcriptionProblem = nil
             if hintRequests.source == .tabBoxes { closeHint() }
@@ -1075,6 +1644,8 @@ final class NativeBoardModel: ObservableObject {
     private func pruneAnnotations() {
         let board = progress.current.board
         InkReasoning.pruneStale(in: &progress.current.ink, board: board)
+        progress.current.refreshHypothesisInk()
+        progress.current.boxes.pruneALS(on: board)
         progress.current.marks.removeAll { mark in
             mark.digit > 0
                 && (board.values[mark.cell] != 0
@@ -1083,14 +1654,36 @@ final class NativeBoardModel: ObservableObject {
         }
         progress.current.chains.prune(board: board)
     }
-    private func boardDidChange(previous: NativeBoardSnapshot? = nil, explicitRemovals: [UInt16] = []) {
+    func rememberFeedbackPath(_ result: SolutionPathResult, config: NativeSolverConfig) {
+        guard config == solverConfig, result.steps.first?.source == progress.current.board else { return }
+        feedbackCurrentPath = result.steps.compactMap { row in
+            guard row.step.deletions.contains(where: { $0 != 0 }),
+                  let after = row.step.applying(to: row.source) else { return nil }
+            return BoardTechniqueDeletion(step: row.step, source: row.source, after: after, config: config)
+        }
+    }
+
+    private func attributedFeedback(_ source: BoardFeedbackSource, from before: NativeBoardSnapshot,
+                                    to after: NativeBoardSnapshot) -> BoardFeedbackSource {
+        guard !generalOptions.purePlayMode, source == .play || source == .technique(nil),
+              before.values == after.values, before.candidates != after.candidates else { return source }
+        let matches: (BoardTechniqueDeletion) -> Bool = { $0.matches(from: before, to: after) }
+        if let deletion = feedbackCurrentPath.first(where: matches) { return .technique(deletion.technique) }
+        if let reference = feedbackReferencePath, reference.basis == .init(board: before, config: solverConfig),
+           let deletion = reference.feedbackDeletions.first(where: matches) { return .technique(deletion.technique) }
+        return source
+    }
+
+    private func boardDidChange(previous: NativeBoardSnapshot? = nil, explicitRemovals: [UInt16] = [], feedback: BoardFeedbackSource = .play) {
+        pendingMergedInkLink = nil
+        if !chainSession.inkReview.isEmpty { chainSession.reset() }
         preparedHints.invalidate()
-        namedCatalogue.discardCachedBoard()
+        namedCatalogue.invalidateForBoardChange()
         scheduleHintPreparation()
         lastBoardBefore = previous ?? progress.boardUndo.last
         pruneAnnotations()
         let priorReading = interruptedReading ?? ((readingOrigin == .ordinary || knownTechnique != nil) && sourceIsCurrent?() == true ? reading : nil)
-        closeHint()
+        resetHint(keepingTechniqueCatalogue: choosingTechnique)
         if let prior = priorReading, prior.remainingProof(on:progress.current.board) != nil {
             interruptedReading = prior
         }
@@ -1098,7 +1691,9 @@ final class NativeBoardModel: ObservableObject {
         autosave()
         didEdit?(progress.current.board)
         let board = progress.current.board
-        if let before = lastBoardBefore { didCommitBoardDigits?(before, explicitRemovals) }
+        if let before = lastBoardBefore, let didCommitBoardDigits {
+            didCommitBoardDigits(before, explicitRemovals, attributedFeedback(feedback, from: before, to: board))
+        }
         if generalOptions.showSudokuSolved, lastBoardBefore?.values.contains(0) == true,
            progress.extra?.editingClues != true, !board.values.contains(0),
            (0..<81).allSatisfy({ board.legalMask(at: $0) & NativeBoardSnapshot.bit(board.values[$0]) != 0 }) {
@@ -1107,9 +1702,16 @@ final class NativeBoardModel: ObservableObject {
     }
 
     func history(redo: Bool) {
+        if heldReturnPending { indicateHeldReturn(); return }
+        transferRequest = nil
+        pendingInkTransfer = nil
+        recentBoxLink = nil
+        boxTransfer = nil
         guard frozen == nil, canEdit else { return }
+        if performHeldDraftHistory(redo: redo) { return }
         objectWillChange.send()
         finishPointer()
+        pendingMergedInkLink = nil
         guard historyAvailable(redo: redo) else { return }
         actionLabel = redo ? "重做" : "撤销"
         if tool == .play {
@@ -1123,33 +1725,35 @@ final class NativeBoardModel: ObservableObject {
             } else {
                 return
             }
-            boardDidChange(previous: previous)
+            boardDidChange(previous: previous, feedback: .history(redo: redo))
         } else {
-            switch tool {
-            case .color:
-                if redo, let next = progress.markRedo.popLast() {
-                    progress.markUndo.append(progress.current.marks)
-                    progress.current.marks = next
-                } else if !redo, let next = progress.markUndo.popLast() {
-                    progress.markRedo.append(progress.current.marks)
-                    progress.current.marks = next
-                } else {
-                    return
+            if !progress.restoreHypothesis(origin: tool, forward: redo) {
+                switch tool {
+                case .color:
+                    if redo, let next = progress.markRedo.popLast() {
+                        progress.markUndo.append(progress.current.marks)
+                        progress.current.marks = next
+                    } else if !redo, let next = progress.markUndo.popLast() {
+                        progress.markRedo.append(progress.current.marks)
+                        progress.current.marks = next
+                    } else {
+                        return
+                    }
+                case .ink:
+                    var value = progress.current.ink
+                    progress.inkHistory.restore(&value, redo: redo)
+                    progress.current.ink = value
+                case .chain:
+                    chainSession.reset()
+                    var value = progress.current.chains
+                    progress.chainHistory.restore(&value, redo: redo)
+                    progress.current.chains = value
+                case .boxes:
+                    var value = progress.current.boxes
+                    progress.boxHistory.restore(&value, redo: redo)
+                    progress.current.boxes = value
+                case .play: return
                 }
-            case .ink:
-                var value = progress.current.ink
-                progress.inkHistory.restore(&value, redo: redo)
-                progress.current.ink = value
-            case .chain:
-                chainSession.reset()
-                var value = progress.current.chains
-                progress.chainHistory.restore(&value, redo: redo)
-                progress.current.chains = value
-            case .boxes:
-                var value = progress.current.boxes
-                progress.boxHistory.restore(&value, redo: redo)
-                progress.current.boxes = value
-            case .play: return
             }
             pruneAnnotations()
             timeline.observe(progress.current, proof: reading?.id)
@@ -1164,16 +1768,32 @@ final class NativeBoardModel: ObservableObject {
     }
 
     private func register(_ previous: BoardPage) {
+        if previous != progress.current { transferRequest = nil; boxTransfer = nil; pendingInkTransfer = nil; recentBoxLink = nil }
+        if previous.board != progress.current.board || previous.boxes != progress.current.boxes {
+            progress.current.boxes.pruneALS(on: progress.current.board)
+        }
         if previous.boxes != progress.current.boxes || previous.chains != progress.current.chains {
             scheduleHintPreparation()
         }
         if previous.ink != progress.current.ink { InkReasoning.reconcile(&progress.current.ink) }
-        if previous.ink != progress.current.ink { progress.inkHistory.record(previous.ink) }
+        if previous.ink != progress.current.ink {
+            let sequence = max(progress.latestHypothesisSequence, previous.ink.priorHypothesisSequences?.values.max() ?? 0)
+            progress.current.ink.renewChangedStarts(from: previous.ink, through: sequence)
+            let patch = progress.hypothesisSequence.map { _ in HypothesisEdit.ink(InkHistoryPatch(previous.ink, progress.current.ink)) }
+            progress.inkHistory.record(previous.ink, hypothesisEdit: patch)
+            progress.current.refreshHypothesisInk()
+        }
         if previous.chains != progress.current.chains { progress.chainHistory.record(previous.chains) }
         if previous.boxes != progress.current.boxes { progress.boxHistory.record(previous.boxes) }
         timeline.observe(progress.current, proof: reading?.id)
     }
-    private func resetKeys() {
+    private func resetKeys(keepingReturnQuestion: Bool = false) {
+        if !keepingReturnQuestion {
+            cancelHypothesisConfirmation()
+            endHypothesis(acceptReleasedClick: false)
+        }
+        borrowedKeyPress = nil
+        cancelFilterPreview()
         revealAllCandidates = false
         revealActiveCandidates = false
         keyboardHouse = nil
@@ -1200,25 +1820,51 @@ final class NativeBoardModel: ObservableObject {
         }
     }
     func setPreview(_ source: String, down: Bool) {
-        guard frozen == nil, tool != .play, source != "space" || tool == .ink else { return }
+        guard source == "option" || source == "middle", previewKeys.contains(source) != down else { return }
+        if down, frozen != nil || !canEdit || tool == .play { return }
         objectWillChange.send()
         if down {
-            if previewKeys.insert(source).inserted {
+            let entering = previewKeys.isEmpty
+            previewKeys.insert(source)
+            guard entering, !heldReturnPending else { return }
+            if !editingInkDuringPreview {
                 finishPointer()
                 autosave()
             }
+            if tool == .chain, !progress.current.chains.hasPreviewTail,
+               let path = progress.current.chains.assembled(), path.closed, path.premise == nil {
+                let group = palettes[.ink] ?? 0
+                if progress.current.hypothesisBoard(group: group) != nil {
+                    heldHypothesis = HeldHypothesisInteraction(page: progress.current, origin: .chain,
+                        group: group, chainColor: color, usingInkBranch: true)
+                }
+            }
         } else {
             previewKeys.remove(source)
-            if previewKeys.isEmpty { chainSession.cancelPreviewChoice() }
+            if previewKeys.isEmpty {
+                borrowedKeyPress = nil
+                if !heldReturnPending { requestHeldReturn() }
+                chainSession.cancelPreviewChoice()
+            }
         }
     }
+    func reconcileChainPreviewForPointer(optionDown: Bool, middleDown: Bool) {
+        guard tool == .chain, !inHeldHypothesis else { return }
+        // A modifier or middle-button release may have gone to another view.
+        setPreview("option", down: optionDown)
+        if !middleDown { setPreview("middle", down: false) }
+    }
+
     // MARK: - Pointer arbitration and per-tool transactions
 
     func press(
         _ point: CGPoint, button: BoardButton, modifiers: BoardModifiers,
         at now: Int, geometry: BoardGeometry, pressedButtons: Int = 0
     ) {
-        guard frozen == nil, canEdit else { return }
+        guard frozen == nil, canEdit, !heldReturnPending else { return }
+        borrowedKeyPress?.used = true
+        if handleHypothesisPress(point, button: button, modifiers: modifiers, at: now, geometry: geometry) { return }
+        pendingMergedInkLink = nil
         if let held = active, held.button != button, pressedButtons & (held.button == .left ? 1 : 2) != 0 { return }
         cancelHintPreparation()
         let cell = geometry.cell(at: point)
@@ -1232,10 +1878,6 @@ final class NativeBoardModel: ObservableObject {
                                         cell: cell, digit: geometry.digitSlot(at: point))
             playMouse.deselectOnRelease = false
             playMouse.moved = false
-            if let previous = playMouse.previous {
-                playMouse.secondPress = previous.cell == cell && previous.digit == playMouse.press?.digit &&
-                    (0...playInterval).contains(now - previous.at)
-            } else { playMouse.secondPress = false }
             guard let cell = cell else {
                 if let selected = selected { select(selected) }
                 return
@@ -1256,19 +1898,30 @@ final class NativeBoardModel: ObservableObject {
             }
             return
         }
-        guard previewKeys.isEmpty || tool == .chain else { return }
+        guard previewKeys.isEmpty || tool == .chain || editingInkDuringPreview else { return }
         objectWillChange.send()
         if active != nil { finishPointer() }
+        let modifiers = editingInkDuringPreview ? modifiers.subtracting(.option) : modifiers
         let next = BoardPress(
             at: now, point: point, button: button, modifiers: modifiers, cell: cell,
-            digit: geometry.visibleDigit(at: point, board: progress.current.board))
+            digit: geometry.visibleDigit(at: point, board: drawingBoard(progress.current)))
         pair = .none
-        if tool != .boxes, let first = pending?.press, first.button == button, first.modifiers == modifiers,
+        if let first = pending?.press, first.button == button, first.modifiers == modifiers,
             geometry.bounds.contains(first.point), geometry.bounds.contains(point), (0...interval).contains(now - first.at)
         {
-            if tool == .chain && modifiers.isEmpty && chainSession.endpoint == nil {
-                pair = .same
-                preciseOnFirst = preciseOnFirst && first.cell == next.cell && first.digit == next.digit
+            if tool == .boxes {
+                if modifiers.isEmpty && first.digit != nil && first.sameTarget(as: next) {
+                    pair = .same
+                } else if modifiers.isEmpty && button == .right {
+                    pair = .cross
+                }
+            } else if tool == .chain && modifiers.isEmpty && chainSession.endpoint == nil {
+                let sameCandidate = first.cell == next.cell && first.digit == next.digit
+                // Two distinct valid candidates are successive vertices even within the double-click interval.
+                if button != .left || first.digit == nil || next.digit == nil || sameCandidate {
+                    pair = .same
+                    preciseOnFirst = preciseOnFirst && sameCandidate
+                }
             } else if first.sameTarget(as: next) {
                 pair = .same
             } else if modifiers.isEmpty && (button == .right && tool == .color || tool == .ink) {
@@ -1296,6 +1949,12 @@ final class NativeBoardModel: ObservableObject {
     }
 
     func move(_ point: CGPoint, geometry: BoardGeometry) {
+        guard !heldReturnPending else { return }
+        if let held = heldHypothesis {
+            objectWillChange.send()
+            held.draft.move(point)
+            return
+        }
         if tool == .play {
             guard let press = playMouse.press else { return }
             if hypot(point.x - press.point.x, point.y - press.point.y) >= 4 {
@@ -1322,7 +1981,7 @@ final class NativeBoardModel: ObservableObject {
         }
         guard tool != .color || press.erases else { return }
         let rectangle =
-            tool == .chain || tool == .boxes || pair == .same || press.modifiers.contains(.shift)
+            tool == .color || tool == .chain || tool == .boxes || pair == .same || press.modifiers.contains(.shift)
             || (press.erases && press.button != .right)
         let brush = (geometry.grid.width + 20) * radius
         if rectangle || drag == nil {
@@ -1349,6 +2008,8 @@ final class NativeBoardModel: ObservableObject {
     }
 
     func release(_ point: CGPoint, button: BoardButton, at now: Int, geometry: BoardGeometry, modifiers: BoardModifiers? = nil) {
+        guard !heldReturnPending else { return }
+        if handleHypothesisRelease(point, button: button, at: now, geometry: geometry) { return }
         defer { scheduleHintPreparation() }
         if tool == .play {
             releasePlay(point, button: button, at: now, geometry: geometry, modifiers: modifiers)
@@ -1361,19 +2022,22 @@ final class NativeBoardModel: ObservableObject {
             beforeChainSession = chainSession
             beforeClickTimeline = timeline
         }
-        let wasDrag = moved
-        let wasDouble = pair == .same
         if moved {
             move(point, geometry: geometry)
             let previous = progress.current
             if let d = drag {
                 switch tool {
                 case .color:
+                    let scope = markEraseScope
+                    let bounds = d.bounds
+                    let horizontal = bounds.minX...bounds.maxX
+                    let vertical = bounds.minY...bounds.maxY
                     _ = replaceMarks(
                         previous.marks.filter { mark in
                             let rect = geometry.rect(mark.cell, digit: mark.digit)
                             return groupOnPress != nil && groupOnPress != mark.color
-                                || !d.hits(CGPoint(x: rect.midX, y: rect.midY))
+                                || !scope.includes(mark)
+                                || !horizontal.contains(rect.midX) || !vertical.contains(rect.midY)
                         })
                 case .ink:
                     if press.erases {
@@ -1386,11 +2050,16 @@ final class NativeBoardModel: ObservableObject {
                 case .chain:
                     progress.current.chains.edit(
                         rect: d.bounds, erase: press.erases, deleteGroup: groupOnPress, geometry: geometry,
-                        board: previous.board)
+                        board: drawingBoard(previous))
                 case .boxes:
-                    progress.current.boxes.edit(
-                        start: press.point, end: point, dragged: true, erase: press.erases, group: color,
-                        deleteGroup: groupOnPress, geometry: geometry)
+                    if pair == .same && press.button == .right {
+                        progress.current.boxes.eraseCandidateMarks(in: d.bounds, group: groupOnPress ?? color,
+                                                        board: previous.board, geometry: geometry)
+                    } else {
+                        progress.current.boxes.edit(
+                            start: press.point, end: point, dragged: true, erase: press.erases, group: color,
+                            deleteGroup: groupOnPress, geometry: geometry)
+                    }
                 case .play: break
                 }
             }
@@ -1400,7 +2069,7 @@ final class NativeBoardModel: ObservableObject {
                 dirty = true
                 invalidateHintSourceIfNeeded()
             }
-            showPointerResult(previous, press: press, dragged: true)
+            showPointerResult(previous, press: press, dragged: true, double: pair == .same)
         } else if pair == .same {
             restoreSingle()
             let previous = progress.current
@@ -1430,9 +2099,7 @@ final class NativeBoardModel: ObservableObject {
                 }
             }
         }
-        invalidateHintSourceIfNeeded()
-        didFinishPointerGesture?(BoardPointerFeedback(button: button,
-                                                       isDouble: wasDouble, isDrag: wasDrag))
+        if tool != .boxes || pending == nil { invalidateHintSourceIfNeeded() }
         active = nil
         moved = false
         pair = .none
@@ -1445,7 +2112,7 @@ final class NativeBoardModel: ObservableObject {
 
     /// All value and candidate changes use the same undo, hint invalidation, replay
     /// and independent save path as a keyboard edit.
-    private func changePlayBoard(_ change: (inout NativeBoardSnapshot) -> Void) {
+    private func changePlayBoard(feedback: BoardFeedbackSource = .play, _ change: (inout NativeBoardSnapshot) -> Void) {
         guard canEdit, frozen == nil, tool == .play else { return }
         let before = progress.current.board
         change(&progress.current.board)
@@ -1453,7 +2120,7 @@ final class NativeBoardModel: ObservableObject {
         objectWillChange.send()
         progress.boardUndo.append(before)
         progress.boardRedo.removeAll()
-        boardDidChange()
+        boardDidChange(feedback: feedback)
     }
 
     func hasPlayPress(button: BoardButton) -> Bool {
@@ -1484,7 +2151,7 @@ final class NativeBoardModel: ObservableObject {
         chooseTool(.play)
         finishPointer()
         let previous = progress.current.board
-        changePlayBoard { board in
+        changePlayBoard(feedback: .reset) { board in
             for cell in board.values.indices where board.values[cell] == 0 {
                 board.candidates[cell] = board.legalMask(at: cell)
             }
@@ -1500,7 +2167,7 @@ final class NativeBoardModel: ObservableObject {
         guard previous.values.contains(0) else { return }
         chooseTool(.play)
         actionLabel = "求解当前题"
-        changePlayBoard { board in
+        changePlayBoard(feedback: .reset) { board in
             for cell in board.values.indices where board.values[cell] == 0 {
                 board.setValue(values[cell], at: cell)
             }
@@ -1586,7 +2253,6 @@ final class NativeBoardModel: ObservableObject {
             } else {
                 showOperationMessage(button == .left ? "按住 ⌘ 拖动可框选多格" : "选区保持不变")
             }
-            didFinishPointerGesture?(BoardPointerFeedback(button: button, isDouble: playMouse.secondPress, isDrag: true))
             return
         }
         guard let cell = geometry.cell(at: point), let slot = geometry.digitSlot(at: point) else {
@@ -1597,12 +2263,8 @@ final class NativeBoardModel: ObservableObject {
         let flags = modifiers ?? down.modifiers
         let twice = playMouse.released(cell: cell, digit: slot, at: now, interval: playInterval)
         let before = progress.current
-        let didDrag = playMouse.moved
-        let dragBeganWithSecondPress = playMouse.secondPress
         var unavailable: String?
         defer {
-            didFinishPointerGesture?(BoardPointerFeedback(button: button,
-                isDouble: didDrag ? dragBeganWithSecondPress : twice, isDrag: didDrag))
             let after = progress.current
             if let unavailable {
                 unavailableOperation(unavailable)
@@ -1689,7 +2351,8 @@ final class NativeBoardModel: ObservableObject {
             if !previewKeys.isEmpty { return false }
             if press.modifiers.isEmpty { return geometry.bounds.contains(press.point) }
             return press.digit != nil || (press.cell == nil && press.button == .left && press.modifiers.isDisjoint(with: [.shift, .control]))
-        case .boxes, .play: return false
+        case .boxes: return press.modifiers.isEmpty && (press.digit != nil || press.button == .right)
+        case .play: return false
         }
     }
 
@@ -1700,14 +2363,34 @@ final class NativeBoardModel: ObservableObject {
         case .play: return
         case .color: _ = colorClick(p, twice: twice)
         case .boxes:
-            progress.current.boxes.edit(
-                start: p.point, end: p.point, dragged: false, erase: p.erases, group: color, deleteGroup: groupOnPress,
-                geometry: g)
+            if twice, let cell = p.cell, let digit = p.digit {
+                let group: Int?
+                if p.erases, let held = groupOnPress {
+                    group = before.boxes.groups[held].contains(cell) ? held : nil
+                } else {
+                    group = before.boxes.alsMarkGroup(at: cell, activeGroup: color)
+                }
+                if let markGroup = group ?? (before.boxes.footprint.contains(cell) ? nil : color) {
+                    let placed = before.board.values[cell]
+                    progress.current.boxes.editCandidate(cell: cell, digit: placed == 0 ? digit : Int(placed), group: markGroup, erase: p.erases, board: before.board)
+                }
+            } else {
+                progress.current.boxes.edit(
+                    start: p.point, end: p.point, dragged: false, erase: p.erases, group: color, deleteGroup: groupOnPress,
+                    geometry: g)
+            }
         case .chain:
+            let recorded = reusableInkLinks
+            var chains = before.chains
             chainSession.click(
                 p, twice: twice, preciseEligible: preciseOnFirst, palette: color, deleteGroup: groupOnPress,
-                preview: !previewKeys.isEmpty, board: before.board, state: &progress.current.chains,
-                boxes: before.boxes, ink: before.ink)
+                preview: !previewKeys.isEmpty, board: drawingBoard(before), state: &chains,
+                boxes: before.boxes, recorded: recorded, reviewInk: true)
+            if !previewKeys.isEmpty, let record = chainSession.directInkRecord, chains != before.chains {
+                _ = commitInkLinks([record], chains: chains)
+                return
+            }
+            progress.current.chains = chains
         case .ink:
             if p.erases {
                 let d = BoardDrag(points: [p.point], rectangle: false, radius: (g.grid.width + 20) * radius)
@@ -1743,9 +2426,10 @@ final class NativeBoardModel: ObservableObject {
                 showOperationMessage(rectangle ? "拖拽以绘制椭圆" : "拖拽以自由涂鸦")
             }
         case .color:
-            if press.erases { showOperationMessage("拖拽以擦除标色") }
+            if press.erases { showOperationMessage(markEraseScope.guidance) }
         case .boxes:
-            showOperationMessage(press.erases ? "拖拽以移除框内选区" : "拖拽以框选格子")
+            if pair == .same && press.button == .right { showOperationMessage("拖拽以框选 ALS 标记") }
+            else { showOperationMessage(press.erases ? "拖拽以移除框内选区" : "拖拽以框选格子") }
         case .play: break
         }
     }
@@ -1786,6 +2470,8 @@ final class NativeBoardModel: ObservableObject {
             } else if precise {
                 let changed = old.paths != new.paths
                 showOperationMessage(!changed ? "两端之间的链线未改变" : press.erases ? "已删除指定链线" : "已切换指定链线的强弱")
+            } else if !chainSession.inkReview.isEmpty {
+                clearOperationMessage(identifier: "native-board-operation-message")
             } else if !chainSession.choices.isEmpty {
                 showOperationMessage(chainSession.startingSegment ? "请选择起点" : "请选择要连接的链组")
             } else if press.erases {
@@ -1812,8 +2498,22 @@ final class NativeBoardModel: ObservableObject {
                 showOperationMessage(press.digit == nil ? "点击候选以连接链线" : "此端点未连接")
             }
         case .boxes:
-            showOperationMessage(before.boxes == after.boxes ? "选框没有变化" :
-                                 press.erases ? "已移除选框内的格子" : "当前选框共 \(after.boxes.footprint.count) 格")
+            if double && (!dragged || press.button == .right) {
+                let old = before.boxes.alsMarks.reduce(0) { $0 + $1.count }
+                let new = after.boxes.alsMarks.reduce(0) { $0 + $1.count }
+                if new > old { showOperationMessage("已添加 ALS 候选标记") }
+                else if old > new { showOperationMessage("已清除 ALS 候选标记") }
+                else if before.boxes.candidateMarks != after.boxes.candidateMarks {
+                    showOperationMessage(generalOptions.localized("已更新候选标记"))
+                }
+                else if !dragged, let cell = press.cell, before.boxes.footprint.contains(cell),
+                        before.boxes.alsMarkGroup(at: cell, activeGroup: color) == nil {
+                    showOperationMessage("请先切换到覆盖此格的色组")
+                } else { showOperationMessage(press.erases ? "没有命中的候选标记" : "没有命中的候选") }
+            } else {
+                showOperationMessage(before.boxes == after.boxes ? "选框没有变化" :
+                                     press.erases ? "已移除选框内的格子" : "当前选框共 \(after.boxes.footprint.count) 格")
+            }
         }
     }
 
@@ -1821,6 +2521,7 @@ final class NativeBoardModel: ObservableObject {
         guard marks != progress.current.marks else { return false }
         progress.markUndo.append(progress.current.marks)
         progress.markRedo.removeAll()
+        progress.colorHypothesisHistory?.redo.removeAll()
         progress.current.marks = marks
         return true
     }
@@ -1868,10 +2569,12 @@ final class NativeBoardModel: ObservableObject {
         knownTechnique = nil
         knownTechniqueInstance = nil
         readingOrigin = nil
+        readingAnnotations = nil
         tabGroup = nil
         acceptedDigits = 0
         reading = nil
         interruptedReading = nil
+        invalidChainRelations = nil
         timeline.observe(progress.current, proof: nil)
         sourceIsCurrent = nil
         resetHintPreview()
@@ -1879,6 +2582,7 @@ final class NativeBoardModel: ObservableObject {
 
     private func resetHintPreview(keepingKey: Bool = false) {
         hoveredReference = nil
+        hoveredHintStage = nil
         wholeHint = false
         hint = hint.rebound(to: reading?.current.references.count ?? 0, keepingKey: keepingKey)
         hint.setPaused(!hintHasFocus, now: Self.now)
@@ -1887,6 +2591,8 @@ final class NativeBoardModel: ObservableObject {
 
     private func clearTechniqueCatalogue() {
         namedCatalogue.clear()
+        pathHover = nil
+        lastPanelReasoningScope = nil
         techniqueSelection = nil
         techniqueReadingID = nil
     }
@@ -1894,13 +2600,69 @@ final class NativeBoardModel: ObservableObject {
     @discardableResult
     func returnToTechniqueChooser() -> Bool {
         guard canReturnToTechniqueChooser else { return false }
+        requestTechniqueFocus()
         resetHint(keepingTechniqueCatalogue: true)
+        return true
+    }
+
+    func retainBoardFocus() { wantsTechniqueFocus = false }
+
+    private func requestTechniqueFocus() {
+        objectWillChange.send()
+        wantsTechniqueFocus = true
+        techniqueFocusID = UUID()
+    }
+
+    func openTabHints() {
+        guard canEdit, frozen == nil, !heldReturnPending else { return }
+        if inHeldHypothesis {
+            guard heldHypothesis?.projected != nil else { return }
+            openCurrentReasoning()
+            return
+        }
+        let page = progress.current
+        let hasToolClue: Bool
+        switch tool {
+        case .play: hasToolClue = false
+        case .color: hasToolClue = !page.marks.isEmpty
+        case .ink: hasToolClue = !page.ink.strokes.isEmpty
+        case .chain: hasToolClue = page.chains.active != nil || !page.chains.paths.isEmpty
+        case .boxes: hasToolClue = !page.boxes.footprint.isEmpty
+        }
+        if hasToolClue || hintDigits != 0 {
+            openCurrentReasoning()
+        } else {
+            openWholeBoardFromTab()
+        }
+    }
+
+    private func openWholeBoardFromTab() {
+        let enteringCatalogue = !choosingTechnique || techniqueTab != .techniques
+        openTechniqueChooser()
+        if enteringCatalogue { showAnalysisMessage("已打开整盘技巧列表", sound: .openTechniques) }
+    }
+
+    func handleTechniquePanelTab() -> Bool {
+        guard canEdit, frozen == nil, choosingTechnique, techniqueTab != .path else { return false }
+        if let scope = techniqueReasoningScope {
+            guard lastPanelReasoningScope != scope, reasoningSearchScope != scope.input else { return false }
+            if currentReasoning == scope.input, !staleReasoning { return false }
+            openCurrentReasoning()
+            return true
+        }
+        let page = reasoningPage
+        let hasBoxClue = interactionTool == .boxes && !page.boxes.footprint.isEmpty
+        let hasChainClue = interactionTool == .chain && (page.chains.active != nil || !page.chains.paths.isEmpty)
+        guard currentReasoning != nil, hintDigits == 0, !hasBoxClue, !hasChainClue else { return false }
+        openWholeBoardFromTab()
         return true
     }
 
     func openTechniqueChooser() {
         cancelReasoningSearch()
-        guard canEdit, frozen == nil, !choosingTechnique || techniqueTab != .techniques || staleReasoning else { return }
+        guard canEdit, frozen == nil else { return }
+        requestTechniqueFocus()
+        guard !choosingTechnique || techniqueTab != .techniques || staleReasoning else { return }
         cancelHintPreparation()
         showingSolutionPath = false
         objectWillChange.send()
@@ -1908,16 +2670,25 @@ final class NativeBoardModel: ObservableObject {
         // of the palette preserves an already accepted reading.
         if hintRequestPending { closeHint() }
         clearTechniqueCatalogue()
+        lastPanelReasoningScope = techniqueReasoningScope
         namedCatalogue.open(reasoningInput, config: solverConfig, scopes: availableMatchInputs) { [weak self] in self?.objectWillChange.send() }
     }
 
     func openCurrentReasoning() {
-        guard canEdit, frozen == nil, !choosingTechnique || currentReasoning == nil || staleReasoning else { return }
-        guard let scope = matchInput else {
-            cancelReasoningSearch()
-            missingMatchInput()
+        guard canEdit, frozen == nil else { return }
+        if choosingTechnique, techniqueTab == .reasoning, !staleReasoning {
+            lastPanelReasoningScope = techniqueReasoningScope
+            requestTechniqueFocus()
             return
         }
+        guard let requested = techniqueReasoningScope else {
+            cancelReasoningSearch()
+            if tool == .boxes, let reason = techniqueReasoningUnavailableMessage { showAnalysisMessage(reason) }
+            else { missingMatchInput() }
+            return
+        }
+        let scope = requested.input
+        wantsTechniqueFocus = true
         guard reasoningSearchScope != scope else { return }
         cancelHintPreparation()
         let input = reasoningInput
@@ -1929,6 +2700,7 @@ final class NativeBoardModel: ObservableObject {
                   return candidates != 0 && candidates & ~legal == 0
               }) else {
             cancelReasoningSearch()
+            lastPanelReasoningScope = requested
             showAnalysisMessage("当前盘面无法查找思路。请检查已填数字和候选数。")
             return
         }
@@ -1937,6 +2709,10 @@ final class NativeBoardModel: ObservableObject {
         clearOperationMessage(identifier: "native-board-operation-message")
         reasoningSearchScope = scope
         let config = solverConfig
+        if inHeldHypothesis {
+            findCurrentReasoning(scope, input: input, config: config, solution: nil)
+            return
+        }
         inkUniqueness.request(for: input.board) { [weak self] in self?.receivedSolution() }
         inkUniqueness.whenResolvedForReasoning { [weak self] solution in
             guard let self, self.reasoningSearchScope == scope, self.progress.current.board == input.board else { return }
@@ -1947,19 +2723,23 @@ final class NativeBoardModel: ObservableObject {
     private func findCurrentReasoning(_ scope: NativeHintMatchInput, input: CurrentReasoningInput,
                                       config: NativeSolverConfig, solution: [UInt8]?) {
         let prepared = preparedHints
+        let issuingSession = heldHypothesis
         reasoningRequests.start(source: scope.source, compute: { cancelled -> [NativeHintStep]? in
             if let solution, !input.agrees(with: solution) { return nil }
-            return try prepared.steps(scope, on: input.board, config: config, firstOnly: false, cancelled: cancelled)
+            return try prepared.steps(scope, on: input.board, config: config, firstOnly: false,
+                                      allowingChainSegment: true, cancelled: cancelled)
         }, deliver: { [weak self] outcome, _ in
             guard let self else { return }
             self.objectWillChange.send()
             self.reasoningSearchScope = nil
-            guard self.canEdit, self.frozen == nil, self.progress.current.board == input.board, self.matchInput == scope else { return }
+            guard self.canEdit, self.frozen == nil, self.heldHypothesis === issuingSession, !self.heldReturnPending,
+                  self.reasoningPage.board == input.board, self.matchInput == scope else { return }
             switch outcome {
             case .success(.some(let steps)) where !steps.isEmpty:
                 self.showingSolutionPath = false
                 self.clearTechniqueCatalogue()
                 self.namedCatalogue.showMatches(steps, input: input, scope: scope)
+                if self.wantsTechniqueFocus { self.requestTechniqueFocus() }
             case .success(.some):
                 self.showAnalysisMessage(scope.source.noMatchMessage)
             case .success(.none):
@@ -1967,6 +2747,7 @@ final class NativeBoardModel: ObservableObject {
             case .failure(let error):
                 self.showAnalysisMessage(error.localizedDescription, sound: .failure)
             }
+            self.lastPanelReasoningScope = ReasoningScope(board: input.board, input: scope)
         })
     }
 
@@ -1993,7 +2774,9 @@ final class NativeBoardModel: ObservableObject {
 
     func openSolutionPath() {
         cancelReasoningSearch()
-        guard canEdit, frozen == nil, !showingSolutionPath else { return }
+        guard canEdit, frozen == nil else { return }
+        requestTechniqueFocus()
+        guard !showingSolutionPath else { return }
         if hintRequestPending { closeHint() }
         clearTechniqueCatalogue()
         showingSolutionPath = true
@@ -2017,15 +2800,25 @@ final class NativeBoardModel: ObservableObject {
     }
 
     private func currentInstance(_ instance: NativeTechniqueInstance) -> Bool {
-        choosingTechnique && canEdit && frozen == nil && !staleReasoning && namedCatalogue.source == progress.current.board &&
+        choosingTechnique && canEdit && frozen == nil && !staleReasoning && namedCatalogue.source == reasoningPage.board &&
             namedCatalogue.owns(instance)
     }
 
     func adoptTechnique(_ instance: NativeTechniqueInstance) {
         guard currentInstance(instance), let board = namedCatalogue.source else { return }
         let step = instance.step, context = currentReasoning
+        if inHeldHypothesis {
+            guard !heldReturnPending, let scope = currentReasoning, scope == matchInput,
+                  previewHeldSelection(step, on: board) else { return }
+            borrowedCatalogue.clear()
+            focusOnBoardReturn = true
+            return
+        }
         let page = progress.current
-        if reviewHint(step, source: board, keepingTechniqueCatalogue: true, sourceIsCurrent: { [weak self] in
+        let annotations = namedCatalogue.scope?.annotations(for: step, in: page)
+        let anchor = namedCatalogue.scope?.chainAnchor(for: step) ?? []
+        if reviewHint(step, source: board, keepingTechniqueCatalogue: true, annotations: annotations,
+                      chainAnchor: anchor, sourceIsCurrent: { [weak self] in
             guard let self else { return false }
             switch context?.kind {
             case .boxes: return self.progress.current.boxes == page.boxes
@@ -2033,6 +2826,7 @@ final class NativeBoardModel: ObservableObject {
             case .digits, nil: return true
             }
         }) {
+            readingOrigin = namedCatalogue.scope?.source
             techniqueSelection = instance
             techniqueReadingID = reading?.id
             knownTechnique = step.technique
@@ -2078,7 +2872,7 @@ final class NativeBoardModel: ObservableObject {
 
     @discardableResult
     func annotateInstance(_ instance: NativeTechniqueInstance, group: Int, box: Bool) -> Bool {
-        guard (0..<AnnotationPalette.names.count).contains(group), currentInstance(instance) else { return false }
+        guard !inHeldHypothesis, (0..<AnnotationPalette.names.count).contains(group), currentInstance(instance) else { return false }
         finishPointer()
         guard currentInstance(instance) else { return false }
         return annotateHintCells(Set(instance.cells), group: group, box: box)
@@ -2134,13 +2928,18 @@ final class NativeBoardModel: ObservableObject {
             showAnalysisMessage("先框选要分析的格")
             return
         }
+        let selected = Set(cells)
+        let emptyCells = selected.filter { board.values.indices.contains($0) && board.values[$0] == 0 }
+        let annotations = NativeHintAnnotations.boxes(progress.current.boxes.groups.map { group in
+            group.isDisjoint(with: emptyCells) ? [] : group.intersection(selected)
+        })
         let config = solverConfig
         let filter = boxHintFilter
         let digit = filter == 0 ? nil : UInt8(filter.trailingZeroBitCount + 1)
         requestHint(from: .boxes, board: board, sourceIsCurrent: sourceIsCurrent) { cancelled in
-            if let match = try NativeFineHints.search(.boxes(Set(cells), active: false, allowPartial: true),
+            if let match = try NativeFineHints.search(.boxes(emptyCells, active: false, allowPartial: true),
                                                      board: board, config: config, preferredDigit: digit, cancelled: cancelled) {
-                return .step(match.step, partial: match.partial)
+                return .step(match.step, partial: match.partial, annotations: annotations)
             }
             return .noMatch
         }
@@ -2148,14 +2947,7 @@ final class NativeBoardModel: ObservableObject {
     }
 
     func toggleHintDigit(_ digit: UInt8, additive: Bool) {
-        guard canEdit, frozen == nil, (1...9).contains(digit) else { return }
-        let bit = NativeBoardSnapshot.bit(digit)
-        let next = additive ? (hintDigits ^ bit) : (hintDigits & bit != 0 ? 0 : bit)
-        objectWillChange.send()
-        if hintRequests.source == .tabDigits { closeHint() }
-        hintDigits = next
-        let selected = NativeBoardStatus.digits(next)
-        showOperationMessage(selected.isEmpty ? "已清除数字筛选" : "筛选数字 \(selected)")
+        applyFilter(.digit(digit, additive: additive))
     }
 
     private var digitMatchInput: NativeHintMatchInput? {
@@ -2163,21 +2955,52 @@ final class NativeBoardModel: ObservableObject {
         return (1...2).contains(digits.count) ? .digits(digits) : nil
     }
 
-    private var boxMatchInput: NativeHintMatchInput? {
-        let boxes = progress.current.boxes
-        guard !boxes.footprint.isEmpty else { return nil }
+    private var boxMatchInput: NativeHintMatchInput? { boxMatchInput(containing: nil) }
+
+    private var focusedBoxMatchInput: NativeHintMatchInput? {
+        guard tool == .play, selectionCells.count <= 1, let selected else { return nil }
+        return boxMatchInput(containing: selected)
+    }
+
+    private func boxMatchInput(containing anchor: Int?) -> NativeHintMatchInput? {
+        let page = reasoningPage
+        guard !page.boxes.footprint.isEmpty else { return nil }
+        let groups = page.boxes.groups.map { cells -> Set<Int> in
+            if let anchor, !cells.contains(anchor) { return [] }
+            return cells.filter { page.board.values[$0] == 0 }
+        }
+        var active = heldHypothesis?.draft.boxColor ?? palettes[.boxes] ?? 0
+        if anchor != nil, groups[active].isEmpty {
+            guard let first = groups.firstIndex(where: { !$0.isEmpty }) else { return nil }
+            active = first
+        }
         let preferred = boxHintFilter == 0 ? nil : UInt8(boxHintFilter.trailingZeroBitCount + 1)
-        return .boxes(groups: boxes.groups, active: palettes[.boxes] ?? 0, digit: preferred)
+        return .boxes(groups: groups, active: active, digit: preferred)
     }
 
     private var chainMatchInput: NativeHintMatchInput? {
-        NativeFineChain(authored: progress.current.chains, board: progress.current.board).map(NativeHintMatchInput.chain)
+        let page = reasoningPage
+        return NativeFineChain(authored: page.chains, board: page.board).map(NativeHintMatchInput.chain)
     }
 
     private var matchInput: NativeHintMatchInput? {
-        if tool == .chain, !progress.current.chains.paths.isEmpty { return chainMatchInput }
-        if tool == .boxes, let boxes = boxMatchInput { return boxes }
+        if interactionTool == .chain, !reasoningPage.chains.paths.isEmpty { return chainMatchInput }
+        if interactionTool == .boxes, let boxes = boxMatchInput { return boxes }
         return digitMatchInput
+    }
+
+    private var techniqueReasoningScope: ReasoningScope? {
+        guard let input = matchInput, canEdit, frozen == nil else { return nil }
+        if case .boxes(let groups, _, _) = input, groups.allSatisfy(\.isEmpty) { return nil }
+        return ReasoningScope(board: reasoningPage.board, input: input)
+    }
+
+    var techniqueReasoningUnavailableMessage: String? {
+        guard techniqueReasoningScope == nil else { return nil }
+        let page = reasoningPage
+        if interactionTool == .chain && !page.chains.paths.isEmpty { return "补全有效的自由链后再查找。" }
+        if interactionTool == .boxes && !page.boxes.footprint.isEmpty { return "选框内至少需要一个空格。" }
+        return "筛选 1 或 2 个数字，或使用选框、自由链。"
     }
 
     private var availableMatchInputs: [NativeHintMatchInput] {
@@ -2255,17 +3078,22 @@ final class NativeBoardModel: ObservableObject {
                 return
             }
         }
+        searchCurrentClues(fresh: fresh, allowingChainSegment: true)
+    }
+
+    private func searchCurrentClues(fresh: Bool, allowingChainSegment: Bool = false) {
         if tool == .chain, !progress.current.chains.paths.isEmpty, chainMatchInput == nil {
             inspectSource(applyPreview: false)
             return
         }
-        quickHint(force: fresh, includeAuthoredAnalysis: true)
+        quickHint(force: fresh, includeAuthoredAnalysis: true, allowingChainSegment: allowingChainSegment)
     }
 
     // Select the first proof using the same scope and ordering as the matching catalogue.
-    func quickHint(force: Bool = false, includeAuthoredAnalysis: Bool = false) {
+    func quickHint(force: Bool = false, includeAuthoredAnalysis: Bool = false, focusedBox: Bool = false,
+                   allowingChainSegment: Bool = false) {
         guard canEdit, frozen == nil else { return }
-        guard let input = matchInput else {
+        guard let input = focusedBox ? focusedBoxMatchInput : matchInput else {
             if !force { closeHint() }
             missingMatchInput()
             return
@@ -2283,34 +3111,61 @@ final class NativeBoardModel: ObservableObject {
         }
         let config = solverConfig
         let prepared = preparedHints
+        let inkRecords = progress.extra?.inkLinkRecords ?? []
+        let markedALS = includeAuthoredAnalysis && input.kind == .boxes && page.boxes.alsMarkMasks.contains { $0 != 0 }
         requestHint(from: input.source, board: page.board, sourceIsCurrent: { [weak self] in
             guard let self else { return false }
             switch input.kind {
             case .boxes: return self.progress.current.boxes == page.boxes
-            case .chain: return self.progress.current.chains == page.chains
+            case .chain: return self.progress.current.chains == page.chains && self.progress.current.board == page.board
             case .digits: return true
             }
-        }, requestIsCurrent: { [weak self] in self?.tool == tool && self?.matchInput == input }) { cancelled in
-            if let step = try prepared.steps(input, on: page.board, config: config, firstOnly: true, cancelled: cancelled).first {
-                return .step(step)
+        }, requestIsCurrent: { [weak self] in
+            guard let self, self.tool == tool else { return false }
+            return (focusedBox ? self.focusedBoxMatchInput : self.matchInput) == input
+        }) { cancelled in
+            if markedALS {
+                guard let step = try NativeFineHints.markedALS(page.boxes.groups, marks: page.boxes.alsMarkMasks,
+                                                              board: page.board, config: config, cancelled: cancelled),
+                      step.logical != nil else { return .noMatch }
+                return .step(step, annotations: .markedALS(page.boxes.participating(in: step, on: page.board).groups))
             }
-            guard includeAuthoredAnalysis, !cancelled() else { return .noMatch }
+            var analysis: ChainToolAnalysis?
+            if case .chain = input.kind, let path = page.chains.assembled(), includeAuthoredAnalysis || path.premise != nil {
+                guard let sources = path.confirmedInkSources(on: page.board, records: inkRecords) else {
+                    return .notice("盘面前提已改变。请移除受影响的涂鸦链边，重新查看依据再接入。")
+                }
+                let result = try path.conditionalAnalysis(on: page.board, boxes: page.boxes)
+                if path.premise != nil || !sources.isEmpty { return Self.authoredChainAnswer(result, inkSources: sources) }
+                if path.nodes.contains(where: { $0.als != nil }) { return Self.authoredChainAnswer(result) }
+                analysis = result
+            }
+            let match = try prepared.steps(input, on: page.board, config: config, firstOnly: true,
+                                           allowingChainSegment: allowingChainSegment, cancelled: cancelled).first
+            guard !cancelled() else { return .noMatch }
+            if let step = match {
+                let anchor = allowingChainSegment ? input.chainAnchor(for: step) : []
+                let stages = anchor.isEmpty ? nil : step.logical?.stages(page.board, chainAnchor: anchor)
+                return .step(step, stages: stages, annotations: input.annotations(for: step, in: page),
+                             invalidChainRelations: analysis?.invalidRelations)
+            }
+            if let analysis { return Self.authoredChainAnswer(analysis) }
+            guard includeAuthoredAnalysis else { return .noMatch }
             switch input {
             case let .boxes(groups, _, digit):
                 let cells = Set(groups.joined())
                 if let match = try NativeFineHints.search(.boxes(cells, active: false, allowPartial: true),
                     board: page.board, config: config, preferredDigit: digit, cancelled: cancelled) {
-                    return .step(match.step, partial: match.partial)
+                    let sources = groups.indices.filter { !groups[$0].isEmpty }
+                    let annotations = input.boxAnnotations(for: sources, in: page.boxes)
+                    return .step(match.step, partial: match.partial, annotations: annotations)
                 }
-            case .chain:
-                if let path = page.chains.assembly().path {
-                    return try Self.authoredChainAnswer(path, board: page.board)
-                }
-            case .digits: break
+            case .chain, .digits: break
             }
             return .noMatch
         }
-        tabGroup = input.kind == .boxes ? group : nil
+        if case let .boxes(_, active, _) = input { tabGroup = active }
+        else { tabGroup = nil }
         acceptedDigits = filter
     }
 
@@ -2337,16 +3192,18 @@ final class NativeBoardModel: ObservableObject {
                 }
                 self.objectWillChange.send()
                 switch result {
-                case .success(.step(let step, let stages, let partial, let index)):
+                case .success(.step(let step, let stages, let partial, let index, let annotations, let invalidChainRelations)):
                     let digits = self.acceptedDigits
                     let tabGroup = self.tabGroup
                     let drawerWasCollapsed = self.hintDrawerCollapsed
-                    guard self.reviewHint(step, source: board, stages: stages, sourceIsCurrent: sourceIsCurrent) else {
+                    guard self.reviewHint(step, source: board, stages: stages, annotations: annotations,
+                                               sourceIsCurrent: sourceIsCurrent) else {
                         self.closeHint()
                         self.showAnalysisMessage(NativeHintError.engine.localizedDescription, sound: .failure)
                         return
                     }
                     self.hintDrawerCollapsed = drawerWasCollapsed
+                    self.invalidChainRelations = invalidChainRelations
                     self.reading?.index = index
                     self.resetHintPreview()
                     // An authored fallback uses the same annotation and replay lifecycle as the explicit tool action.
@@ -2372,8 +3229,12 @@ final class NativeBoardModel: ObservableObject {
                 case .success(.noMatch):
                     self.closeHint()
                     self.showAnalysisMessage(kind.noMatchMessage)
-                case .success(.notice(let text)):
+                case .success(.notice(let text, let invalidChainRelations)):
                     self.closeHint()
+                    if let invalidChainRelations, !invalidChainRelations.isEmpty {
+                        self.invalidChainRelations = invalidChainRelations
+                        self.sourceIsCurrent = sourceIsCurrent
+                    }
                     self.showAnalysisMessage(text)
                 case .failure(let error):
                     self.closeHint()
@@ -2385,14 +3246,17 @@ final class NativeBoardModel: ObservableObject {
     @discardableResult
     func reviewHint(
         _ step: NativeHintStep, source: NativeBoardSnapshot, stages: [NativeHintStage]? = nil,
-        keepingTechniqueCatalogue: Bool = false, sourceIsCurrent: @escaping () -> Bool = { true }
+        keepingTechniqueCatalogue: Bool = false, annotations: NativeHintAnnotations? = nil,
+        chainAnchor: Set<Int> = [],
+        sourceIsCurrent: @escaping () -> Bool = { true }
     ) -> Bool {
         guard canEdit, frozen == nil, source == progress.current.board, sourceIsCurrent(),
-            step.applying(to: source) != nil
+            step.canPreview(on: source)
         else { return false }
         if (step.technique == .userChain || step.technique == .userInk) && stages?.isEmpty != false { return false }
         resetHint(keepingTechniqueCatalogue: keepingTechniqueCatalogue)
-        reading = NativeHintReading(step: step, source: source, stages: stages)
+        reading = NativeHintReading(step: step, source: source, stages: stages, chainAnchor: chainAnchor)
+        readingAnnotations = annotations
         self.sourceIsCurrent = sourceIsCurrent
         timeline.observe(progress.current, proof: reading?.id)
         resetHintPreview()
@@ -2401,7 +3265,7 @@ final class NativeBoardModel: ObservableObject {
 
     func invalidateHintSourceIfNeeded() {
         invalidateReasoningSearch()
-        if sourceIsCurrent?() == false { closeHint() }
+        if sourceIsCurrent?() == false { resetHint(keepingTechniqueCatalogue: choosingTechnique) }
     }
 
     func moveHint(_ change: Int) {
@@ -2418,7 +3282,8 @@ final class NativeBoardModel: ObservableObject {
         }
         guard let current = reading else { return }
         if change == 1 && current.isFinal { requestOrdinaryHint(continuing:current); return }
-        let index = min(max(0, current.index + change), current.stages.count - 1)
+        let last = current.stages.count - 1
+        let index = change == 100 ? last : min(max(0, current.index + change), last)
         guard index != current.index else { return }
         objectWillChange.send()
         reading?.index = index
@@ -2426,12 +3291,15 @@ final class NativeBoardModel: ObservableObject {
     }
 
     @discardableResult
-    func annotateHint(id: UUID, stage: Int, reference: Int?, whole: Bool, group: Int, box: Bool) -> Bool {
+    func annotateHint(id: UUID, stage: Int, reference: Int?, referenceStage: Int? = nil,
+                      whole: Bool, group: Int, box: Bool) -> Bool {
         guard canEdit, frozen == nil, (0..<4).contains(group), let reading = reading,
             id == reading.id, stage == reading.index, reading.source == progress.current.board,
             sourceIsCurrent?() == true
         else { return false }
-        let refs = reading.current.references
+        let targetStage = referenceStage ?? stage
+        guard (0...stage).contains(targetStage) else { return false }
+        let refs = reading.stages[targetStage].references
         let cells: Set<Int>
         if let index = reference, refs.indices.contains(index) {
             cells = Set(refs[index].cells)
@@ -2462,23 +3330,79 @@ final class NativeBoardModel: ObservableObject {
         return true
     }
 
-    func hintHover(_ index: Int?, whole: Bool = false) {
-        guard frozen == nil, index != hoveredReference || whole != wholeHint else { return }
+    var hoveredHintRelation: NativeProofRelation? {
+        guard !hintDrawerCollapsed, !choosingTechnique, let reading, let hoveredReference,
+              sourceIsCurrent?() == true else { return nil }
+        let references = reading.stages[hoveredHintStage ?? reading.index].references
+        return references.indices.contains(hoveredReference) ? references[hoveredReference].relation : nil
+    }
+
+    func hintHover(_ index: Int?, stage: Int? = nil, whole: Bool = false) {
+        if index != nil || whole {
+            guard frozen == nil, !hintDrawerCollapsed, !choosingTechnique, let reading,
+                  stage.map(reading.stages.indices.contains) ?? true, sourceIsCurrent?() == true else { return }
+        }
+        guard index != hoveredReference || stage != hoveredHintStage || whole != wholeHint else { return }
         objectWillChange.send()
         hoveredReference = index
+        hoveredHintStage = stage
         wholeHint = whole
+    }
+
+    func solutionPathHover(_ reference: NativeHintReference?, owner: UUID, board: NativeBoardSnapshot) {
+        if let reference {
+            guard canEdit, frozen == nil, showingSolutionPath, progress.current.board == board else { return }
+            guard pathHover?.owner != owner || pathHover?.reference != reference else { return }
+            objectWillChange.send()
+            pathHover = (owner, board, reference)
+        } else if pathHover?.owner == owner {
+            objectWillChange.send()
+            pathHover = nil
+        }
+    }
+
+    var canBrowseHintReferences: Bool {
+        frozen == nil && !hintDrawerCollapsed && !choosingTechnique && !hintRequestPending &&
+            hint.available && !hint.isKeyHeld && sourceIsCurrent?() == true
+    }
+
+    func setHintNavigatorActive(_ active: Bool) {
+        guard active != hint.navigatorActive, !active || canBrowseHintReferences else { return }
+        objectWillChange.send()
+        hint.setNavigatorActive(active)
+    }
+
+    func browseHintReferences(_ offset: Int) {
+        guard canBrowseHintReferences else { return }
+        objectWillChange.send()
+        hint.browse(offset)
+    }
+
+    func toggleHintNavigatorHold() {
+        guard canBrowseHintReferences else { return }
+        objectWillChange.send()
+        hint.toggleNavigatorHold()
+        schedule()
     }
 
     @discardableResult
     func applyHint(id: UUID) -> Bool {
+        guard !hasHeldPreview, !inHeldHypothesis else { return false }
         if let pending = transcription { return pending.reading == id && confirmChainTranscription() }
         guard canEdit, frozen == nil, let reading = reading, reading.id == id,
             reading.isFinal
         else { return false }
-        guard reading.source == progress.current.board, sourceIsCurrent?() == true,
-            let changed = reading.step.applying(to: reading.source)
-        else {
+        guard reading.source == progress.current.board, sourceIsCurrent?() == true else {
             closeHint()
+            return false
+        }
+        if case .chain = readingAnnotations, progress.current.chains.assembled()?.premise != nil {
+            unavailableOperation("这条链的结论只在其假设下成立。")
+            return false
+        }
+        guard let changed = reading.step.applying(to: reading.source) else {
+            if reading.step.hasBoardAuthority(on: reading.source) { closeHint() }
+            else { unavailableOperation("链边尚未在当前盘面证实，仅可预览或转录。") }
             return false
         }
         objectWillChange.send()
@@ -2497,6 +3421,15 @@ final class NativeBoardModel: ObservableObject {
             return commitInkAnswer(answer, from: page)
         }
         let before = progress.current
+        var after = before
+        after.board = changed
+        switch readingAnnotations {
+        case .boxes(let groups), .markedALS(let groups):
+            for (index, cells) in groups.enumerated() { after.boxes.groups[index].subtract(cells) }
+        case .chain: after.chains.clear(group: nil)
+        case nil: break
+        }
+        after.boxes.pruneALS(on: changed)
         var rendered = frame
         rendered.reference = nil
         rendered.preview = []
@@ -2507,12 +3440,15 @@ final class NativeBoardModel: ObservableObject {
             proof.phase = "evidence"
             proof.branchPage = before
             var applied = rendered
-            applied.page.board = changed
+            applied.page = after
             applied.showHistoricalRemovals = true
             let image = try BoardPainter.png(applied)
-            if readingOrigin == .boxes || readingOrigin == .chain {
+            let authoredBoxes: Bool
+            if case .markedALS = readingAnnotations { authoredBoxes = true }
+            else { authoredBoxes = readingOrigin == .boxes }
+            if authoredBoxes || readingOrigin == .chain {
                 var input = try NativeReplayFrame.capture(BoardFrame(page: before, visual: visual, general: generalOptions), kind: "authored-input",
-                                                          label: readingOrigin == .boxes ? "选框" : "自由链", freeze: true)
+                                                          label: authoredBoxes ? "选框" : "自由链", freeze: true)
                 input.phase = "input"
                 proof.kind = "authored-result"
                 proof.phase = "result"
@@ -2521,24 +3457,27 @@ final class NativeBoardModel: ObservableObject {
             appliedPreview = (image, text)
             actionLabel = "应用提示"
         } catch { problem = error.localizedDescription; return false }
-        if readingOrigin == .boxes { progress.current.boxes.clear(group: nil) }
-        if readingOrigin == .chain {
-            progress.current.chains.clear(group: nil)
-            chainSession.reset()
-        }
+        if after.chains != before.chains { chainSession.reset() }
+        progress.current = after
         register(before)
         tool = .play
-        progress.boardUndo.append(progress.current.board)
+        progress.boardUndo.append(before.board)
         progress.boardRedo.removeAll()
-        progress.current.board = changed
-        boardDidChange(explicitRemovals: reading.step.deletions)
+        boardDidChange(explicitRemovals: reading.step.deletions, feedback: .technique(.init(step: reading.step, config: solverConfig)))
         return true
     }
 
     func hintKey(down: Bool, now: Int) {
         guard frozen == nil, interruptedReading == nil else { return }
         objectWillChange.send()
-        if down, reading == nil, !hintRequestPending { openHint() }
+        if down {
+            if !hintHasFocus { focus(true, now: now) }
+            hoveredReference = nil
+            hoveredHintStage = nil
+            wholeHint = false
+            hint.setNavigatorActive(false)
+            if reading == nil, !hintRequestPending { openHint() }
+        }
         if hintRequests.deferInput(.key(down: down, time: now)) { return }
         if down {
             hint.press(now)
@@ -2556,12 +3495,28 @@ final class NativeBoardModel: ObservableObject {
 
     // MARK: - Tool shortcuts and source-specific reasoning
 
-    func toolKey(_ key: BoardTool, down: Bool, now: Int) {
-        guard canEdit, frozen == nil else { return }
+    func toolKey(_ key: BoardTool, down: Bool, now: Int, allowClearing: Bool = true) {
+        guard canEdit, frozen == nil, !heldReturnPending else { return }
+        if hasHeldPreview && [.ink, .chain].contains(tool) && [.ink, .boxes, .chain].contains(key) {
+            if down {
+                guard borrowedKeyPress?.tool != key else { return }
+                let togglingOff = inHeldHypothesis && (interactionTool == key || tool == key)
+                borrowedKeyPress = (key, now, false)
+                _ = selectBorrowedTool(key)
+                if togglingOff { borrowedKeyPress = nil }
+            } else if let pressed = borrowedKeyPress, pressed.tool == key {
+                borrowedKeyPress = nil
+                if inHeldHypothesis, interactionTool == key, pressed.used || now - pressed.at >= 250 {
+                    requestHeldReturn()
+                }
+            }
+            return
+        }
+        if inHeldHypothesis { return }
         if down {
             guard toolKeyState == nil else { return }
             let previous = tool
-            let double = lastToolTap.flatMap { tap -> BoardTool? in
+            let double = (allowClearing ? lastToolTap : nil).flatMap { tap -> BoardTool? in
                 tap.key == key && (0...300).contains(now - tap.at) && tap.board == progress.current.board
                     ? tap.origin : nil
             }
@@ -2575,7 +3530,7 @@ final class NativeBoardModel: ObservableObject {
             doubleToolOrigin = nil
             if press.used || now - press.at >= 250 {
                 if active != nil { endingBorrow = press.previous } else { chooseTool(press.previous) }
-            } else if let origin = double {
+            } else if allowClearing, let origin = double {
                 if key != .play { clearAnnotations(all: false) }
                 chooseTool(key == .play ? .play : origin)
             } else {
@@ -2584,9 +3539,19 @@ final class NativeBoardModel: ObservableObject {
                 } else if key != press.previous {
                     settledOrigins[key] = press.previous
                 }
-                lastToolTap = (key, now, press.previous, progress.current.board)
+                if allowClearing { lastToolTap = (key, now, press.previous, progress.current.board) }
             }
         }
+    }
+    @discardableResult
+    private func selectBorrowedTool(_ next: BoardTool) -> Bool {
+        if inHeldHypothesis { borrowedCatalogue.clear(); cancelReasoningSearch() }
+        if inHeldHypothesis, next == interactionTool || next == tool {
+            requestHeldReturn()
+            return true
+        }
+        guard next != tool else { return false }
+        return borrowHypothesisTool(next)
     }
     func startKey(down: Bool, now: Int) {
         guard tool == .ink, frozen == nil else { return }
@@ -2619,7 +3584,9 @@ final class NativeBoardModel: ObservableObject {
     }
     var erasingInk: Bool { tool == .ink && active?.erases == true }
     var eraserModeTitle: String { wholeStroke ? "整笔擦除" : "局部擦除" }
-    var nextChainTitle: String { progress.current.chains.nextStrong ? "下一条为强链" : "下一条为弱链" }
+    var nextChainTitle: String {
+        (heldHypothesis?.draft.chains.nextStrong ?? progress.current.chains.nextStrong) ? "下一条为强链" : "下一条为弱链"
+    }
     var eraserPercent: Int { Int((radius * 200).rounded()) }
     func chooseWidth(_ index: Int) {
         let width = min(3, max(0, index))
@@ -2643,6 +3610,11 @@ final class NativeBoardModel: ObservableObject {
         }
     }
     func inkNumber(_ digit: UInt8, cross: Bool) {
+        if let held = heldHypothesis, held.activeTool == .ink, let cell = selected {
+            flushHypothesisStart()
+            recordHypothesisStart(cell: cell, digit: Int(digit), cross: cross)
+            return
+        }
         guard tool == .ink, frozen == nil, canEdit, let cell = selected, (1...9).contains(digit) else { return }
         objectWillChange.send()
         finishPointer()
@@ -2700,6 +3672,13 @@ final class NativeBoardModel: ObservableObject {
     }
 
     func chainAction(_ action: String) {
+        if let held = heldHypothesis {
+            guard held.activeTool == .chain else { return }
+            objectWillChange.send()
+            cancelHypothesisConfirmation()
+            held.draft.chainAction(action)
+            return
+        }
         guard tool == .chain, canEdit, frozen == nil else { return }
         objectWillChange.send()
         finishPointer()
@@ -2715,14 +3694,29 @@ final class NativeBoardModel: ObservableObject {
     }
 
     func chooseChainNode(_ node: ChainToolNode) {
+        if let held = heldHypothesis {
+            guard !heldReturnPending, held.activeTool == .chain, let board = held.draft.page.hypothesisBoard(group: held.draft.group) else { return }
+            objectWillChange.send()
+            cancelHypothesisConfirmation()
+            held.draft.chooseChainNode(node, board: board, ink: held.chainInk(from: held.draft.page),
+                                       records: held.tailProof == nil ? reusableInkLinks : [])
+            return
+        }
         guard tool == .chain, canEdit, frozen == nil else { return }
         objectWillChange.send()
         finishPointer()
         let before = progress.current
         let startingSegment = chainSession.startingSegment
+        let recorded = reusableInkLinks
+        var chains = before.chains
         chainSession.choose(
-            node, board: before.board, state: &progress.current.chains, preview: !previewKeys.isEmpty,
-            boxes: before.boxes, ink: before.ink)
+            node, board: drawingBoard(before), state: &chains, preview: !previewKeys.isEmpty,
+            boxes: before.boxes, recorded: recorded, reviewInk: true)
+        if let record = chainSession.directInkRecord, chains != before.chains {
+            _ = commitInkLinks([record], chains: chains)
+            return
+        }
+        progress.current.chains = chains
         if let rejection = chainSession.previewRejection {
             showOperationFeedback(generalOptions.localized(rejection.message), sound: .unavailable)
         } else if before.chains != progress.current.chains {
@@ -2764,13 +3758,18 @@ final class NativeBoardModel: ObservableObject {
                 showAnalysisMessage(assembled.message)
                 return
             }
+            guard let sources = path.confirmedInkSources(on: page.board, records: progress.extra?.inkLinkRecords ?? []) else {
+                showAnalysisMessage("盘面前提已改变。请移除受影响的涂鸦链边，重新查看依据再接入。")
+                return
+            }
             requestHint(
                 from: .chain, board: page.board,
                 sourceIsCurrent: { [weak self] in
-                    self?.progress.current.chains == page.chains
-                }
+                    self?.progress.current.chains == page.chains && self?.progress.current.board == page.board
+                },
+                requestIsCurrent: { [weak self] in applyPreview || self?.tool == .chain }
             ) { _ in
-                try Self.authoredChainAnswer(path, board: page.board)
+                Self.authoredChainAnswer(try path.conditionalAnalysis(on: page.board, boxes: page.boxes), inkSources: sources)
             }
         case .boxes:
             openBoxHint(
@@ -2782,15 +3781,21 @@ final class NativeBoardModel: ObservableObject {
             openHint()
         }
     }
-    private static func authoredChainAnswer(_ path: ChainToolPath, board: NativeBoardSnapshot) throws -> NativeHintAnswer {
-        let result = try path.analyze(board: board)
+    private static func authoredChainAnswer(_ result: ChainToolAnalysis, inkSources: [InkLinkRecord] = []) -> NativeHintAnswer {
         if let step = result.step, result.status == .proven || result.status == .assumed {
-            return .step(step, stages: result.stages)
+            let evidence = inkSources.map { record in
+                NativeHintStage(title: "玩家确认的涂鸦依据", text: [record.basis.endpoints, record.basis.branchAssumptions,
+                    record.proofDescription].joined(separator: "\n"),
+                    references: (record.basis.left + record.basis.right).map { atom in
+                        .cell(atom / 10, digits: NativeBoardSnapshot.bit(UInt8(atom % 10)))
+                    })
+            }
+            return .step(step, stages: evidence + result.stages, annotations: .chain, invalidChainRelations: result.invalidRelations)
         }
-        return result.status == .noConclusion ? .noMatch : .notice(result.message)
+        return .notice(result.message, invalidChainRelations: result.invalidRelations)
     }
 
-    private func inspectInk(from page: BoardPage, applyPreview: Bool) -> Bool {
+    private func inspectInk(from page: BoardPage, applyPreview: Bool, adoptStartGroup: Bool = true) -> Bool {
         if applyPreview, let displayed = reading, displayed.step.technique == .userInk {
             return applyHint(id: displayed.id)
         }
@@ -2805,21 +3810,35 @@ final class NativeBoardModel: ObservableObject {
                 return self.tool == .ink && self.color == group && self.progress.current.ink == page.ink
             })
         }
+        guard adoptStartGroup else {
+            showAnalysisMessage("这个结论只改涂鸦起点。按反引号键可采纳。")
+            return true
+        }
         return commitInkAnswer(answer, from: page)
     }
 
-    private func commitInkAnswer(_ answer: InkReasoning.Proposal, from page: BoardPage) -> Bool {
+    private func commitInkAnswer(_ answer: InkReasoning.Proposal, from page: BoardPage,
+                                 explanation: String? = nil, nativeDiagram: BoardAnswerDiagram? = nil) -> Bool {
         let adopting = answer.step == nil
-        let text = answer.stage?.text ?? ""
+        let text = explanation ?? answer.stage?.text ?? ""
         do {
-            let picture = frame
+            var picture = frame
+            if let nativeDiagram { picture.answerDiagram = nativeDiagram }
             var input = try NativeReplayFrame.capture(picture, kind: adopting ? "doodle-or-input" : "doodle-conclusion-input",
                                                      label: "涂鸦推理", text: text, freeze: true)
             input.phase = "input"
             input.branchPage = page
+            if !answer.consensus.isEmpty {
+                input.branchProofs = ReplayBranchProof.capture(answer.consensus, page: page)
+            }
             var applied = picture
             applied.page.board = answer.board
             if adopting { applied.page.ink = answer.ink }
+            if explanation != nil {
+                applied.answerDiagram = nil
+                applied.hintIllustration = nil
+                applied.preview = []
+            }
             applied.showHistoricalRemovals = true
             appliedPreview = (try BoardPainter.png(applied), text)
             proofFrames = [input]
@@ -2837,20 +3856,33 @@ final class NativeBoardModel: ObservableObject {
             for atom in answer.step?.inkConclusions?.falses ?? [] {
                 removals[atom / 10] |= NativeBoardSnapshot.bit(UInt8(atom % 10))
             }
-            boardDidChange(explicitRemovals: removals)
+            boardDidChange(explicitRemovals: removals, feedback: .technique(nil))
         }
-        showOperationMessage(adopting ? "已采纳涂鸦推理" : "已应用涂鸦结论")
+        pendingMergedInkLink = nil
+        showOperationMessage(explanation != nil ? "已合并涂鸦起点" : adopting ? "已采纳涂鸦推理" : "已应用涂鸦结论")
         return true
     }
 
-    func annotationWheel(_ delta: Double, now: Int, command: Bool) -> Bool {
+    func annotationWheel(_ delta: Double, now: Int, command: Bool, pointer: CGPoint) -> Bool {
+        if inHeldHypothesis {
+            guard !heldReturnPending, !command, [.boxes,.chain].contains(interactionTool),
+                  delta.isFinite, delta != 0 else { return true }
+            return stepAnnotationWheel(delta, now: now, command: false)
+        }
         if wheel(delta, now: now) { return true }
         guard tool != .play, frozen == nil, delta.isFinite, delta != 0 else { return false }
-        if !previewKeys.isEmpty { return true }
+        if !previewKeys.isEmpty && !(editingInkDuringPreview && active?.erases == true) { return true }
         if active?.erases == true && (tool == .ink || tool == .color) {
             objectWillChange.send()
-            radius = min(0.2, max(0.006, radius + CGFloat(delta) * 0.005))
-            if let d = drag, let end = d.points.last, let geometry = lastGeometry { move(end, geometry: geometry) }
+            let newRadius = min(0.2, max(0.006, radius + CGFloat(delta) * 0.005))
+            if tool == .ink, drag?.rectangle == false, let geometry = lastGeometry {
+                move(pointer, geometry: geometry)
+                drag?.resizeEraser(to: (geometry.grid.width + 20) * newRadius)
+                radius = newRadius
+            } else {
+                radius = newRadius
+                if let end = drag?.points.last, let geometry = lastGeometry { move(end, geometry: geometry) }
+            }
             return true
         }
         if command && tool != .ink { return false }
@@ -2858,6 +3890,10 @@ final class NativeBoardModel: ObservableObject {
     }
 
     func statusPaletteWheel(_ delta: Double, at now: Int) -> Bool {
+        if inHeldHypothesis {
+            guard !heldReturnPending, delta.isFinite, delta != 0 else { return true }
+            return stepAnnotationWheel(delta, now: now, command: false)
+        }
         guard canEdit, frozen == nil, tool != .play, active == nil, previewKeys.isEmpty,
               !hint.isKeyHeld, delta.isFinite, delta != 0 else { return false }
         return stepAnnotationWheel(delta, now: now, command: false)
@@ -2878,7 +3914,7 @@ final class NativeBoardModel: ObservableObject {
                 if command {
                     chooseWidth(inkWidth + change)
                 } else {
-                    chooseColor((color + change + 6) % 6)
+                    chooseColor((interactionColor + change + 6) % 6)
                 }
             }
         }
@@ -2892,9 +3928,11 @@ final class NativeBoardModel: ObservableObject {
         if frozen == nil && (hintRequestPending || transcription != nil) { closeHint() }
         if frozen == nil { closeTechniqueChooser() }
         if frozen == nil {
-            let captured = frame
+            let captured = interactionFrame
             do {
                 var image = try NativeReplayFrame.capture(captured, kind: "snapshot", label: "冻结画面", text: reading?.current.text ?? "", freeze: true)
+                // The PNG owns the conditional view. Replay and continuation own the actual position.
+                if inHeldHypothesis { image.page = progress.current }
                 image.branchPage = progress.current
                 if recorder.capture([image], nowNanos: Self.nanos, wallMillis: Self.wall) { dirty = true; autosave() }
                 frozen = captured
@@ -2977,13 +4015,113 @@ extension NativeBoardModel {
         togglePlayCandidate(digit, in: cells)
     }
 
+    enum ReasoningAction: Equatable {
+        case preview(enabled: Bool), searching, previewOnly, confirmBorrowed, saveInkRelation(UUID), apply(UUID), transcribe(UUID)
+
+        var title: String {
+            switch self {
+            case .preview: return "推理预览"
+            case .confirmBorrowed: return "确认此步"
+            case .saveInkRelation: return "保存强关系"
+            case .searching: return "推理中"
+            case .previewOnly: return "仅可预览"
+            case .apply: return "应用结论"
+            case .transcribe: return "确认转录"
+            }
+        }
+
+        var enabled: Bool {
+            switch self {
+            case .preview(let enabled): return enabled
+            case .searching, .previewOnly: return false
+            case .apply, .transcribe, .confirmBorrowed, .saveInkRelation: return true
+            }
+        }
+    }
+
+    private var currentFinalReading: NativeHintReading? {
+        guard !choosingTechnique, let reading, reading.isFinal, reading.source == progress.current.board,
+              sourceIsCurrent?() == true else { return nil }
+        return reading
+    }
+
+    var reasoningAction: ReasoningAction? {
+        guard canEdit, !reviewing, frozen == nil, !choosingTechnique else { return nil }
+        if hasHeldPreview || inHeldHypothesis {
+            guard inHeldHypothesis, !heldReturnPending else { return nil }
+            if heldEvaluationPending { return .searching }
+            return heldStepPreviewed ? .confirmBorrowed : .preview(enabled: heldStepCanPreview)
+        }
+        if let record = mergedInkLinkPreview { return .saveInkRelation(record.id) }
+        let hasInput: Bool
+        switch tool {
+        case .boxes: hasInput = boxMatchInput != nil
+        case .chain: hasInput = !progress.current.chains.paths.isEmpty
+        case .ink:
+            hasInput = !progress.current.ink.strokes.isEmpty
+        case .play:
+            guard focusedBoxMatchInput != nil else { return nil }
+            hasInput = true
+        case .color: return nil
+        }
+        if hintRequestPending { return .searching }
+        if let final = currentFinalReading {
+            if transcribingChain { return .transcribe(final.id) }
+            return final.step.hasBoardAuthority(on: final.source) ? .apply(final.id) : .previewOnly
+        }
+        return .preview(enabled: hasInput && interruptedReading == nil)
+    }
+
+    func performReasoningAction(_ displayed: ReasoningAction) {
+        // A completed search can replace Preview with Apply between mouse events.
+        guard displayed.enabled, reasoningAction == displayed else { return }
+        enterBoardKey()
+    }
+
     func enterBoardKey() {
-        guard canEdit, frozen == nil, !choosingTechnique else { return }
-        if let reading, reading.isFinal, reading.source == progress.current.board, sourceIsCurrent?() == true {
+        guard canEdit, frozen == nil, !heldReturnPending else { return }
+        if hasHeldPreview {
+            confirmHeldHypothesis()
+            return
+        }
+        if let record = mergedInkLinkPreview {
+            saveMergedInkLink(record)
+            return
+        }
+        if !choosingTechnique, tool == .chain, chainSession.inkReview.count == 1, let record = chainSession.inkReview.first {
+            _ = confirmInkLink(record)
+            return
+        }
+        if !choosingTechnique, enterChainTranscription(prepare: false) { return }
+        if let reading = currentFinalReading {
             _ = applyHint(id: reading.id)
             return
         }
-        guard tool == .play, let cell = selected else { return }
+        if !choosingTechnique, readingOrigin == .tabChain, let reading, reading.step.logical != nil,
+           reading.source == progress.current.board, sourceIsCurrent?() == true {
+            enterHintReading(id: reading.id)
+            return
+        }
+        switch tool {
+        case .boxes, .chain:
+            previewStructuredAnswer()
+            return
+        case .ink:
+            guard !hintRequestPending else { return }
+            cancelReasoningSearch()
+            finishPointer()
+            if !inspectInk(from: progress.current, applyPreview: false, adoptStartGroup: false) {
+                showAnalysisMessage("当前涂鸦没有可应用的结论")
+            }
+            return
+        case .play:
+            if focusedBoxMatchInput != nil {
+                previewStructuredAnswer()
+                return
+            }
+        default: return
+        }
+        guard let cell = selected else { return }
         let cells = selectionCells.isEmpty ? [cell] : selectionCells
         if cells.count == 1, let single = playSingle(at: cell) {
             edit(single)
@@ -2995,14 +4133,55 @@ extension NativeBoardModel {
         togglePlayCandidate(digit, in: cells, individually: true)
     }
 
+    func enterHintReading(id: UUID) {
+        guard canEdit, frozen == nil, !choosingTechnique, let reading, reading.id == id,
+              !reading.isFinal, !hintRequestPending, reading.source == progress.current.board,
+              sourceIsCurrent?() == true else { return }
+        if readingOrigin == .tabChain || tool == .boxes || tool == .chain || focusedBoxMatchInput != nil {
+            setHintDrawerCollapsed(false)
+            moveHint(100)
+        }
+    }
+
+    private func previewStructuredAnswer() {
+        guard !hintRequestPending else { return }
+        finishPointer()
+        switch tool {
+        case .boxes: guard boxMatchInput != nil else { return }
+        case .chain: guard !progress.current.chains.paths.isEmpty else { return }
+        case .play: guard focusedBoxMatchInput != nil else { return }
+        default: return
+        }
+
+        cancelReasoningSearch()
+        let isCurrentReading = tool == .boxes && (readingOrigin == .boxes || readingOrigin == .tabBoxes) ||
+            tool == .chain && (readingOrigin == .chain || readingOrigin == .tabChain)
+        let needsValidation = tool == .chain && invalidChainRelations == nil && progress.current.chains.assembled() != nil
+        if isCurrentReading, !needsValidation, let reading, reading.source == progress.current.board, sourceIsCurrent?() == true {
+            setHintDrawerCollapsed(false)
+            moveHint(100)
+            return
+        }
+
+        if tool == .play { quickHint(force: true, focusedBox: true) }
+        else { searchCurrentClues(fresh: true) }
+        // This defers a stage jump until the matched proof is ready. A key
+        // pressed while the request runs can never defer an application.
+        if hintRequestPending { moveHint(100) }
+    }
+
     func keyboardFilter(_ digit: UInt8, additive: Bool, invert: Bool = false) {
-        let bit = NativeBoardSnapshot.bit(digit)
-        guard hintDigits & bit != 0 || displayedCandidates.contains(where: { $0 & bit != 0 }) else {
+        guard canEdit, frozen == nil, (1...9).contains(digit) else { return }
+        guard canPreviewFilterDigit(digit) else {
             unavailableOperation("当前盘面没有这个候选数。")
             return
         }
-        toggleHintDigit(digit, additive: additive)
-        if invert { inverseFilter.toggle() }
+        applyFilter(.digit(digit, additive: additive, invert: invert))
+    }
+
+    private func canPreviewFilterDigit(_ digit: UInt8) -> Bool {
+        let bit = NativeBoardSnapshot.bit(digit)
+        return hintDigits & bit != 0 || displayedCandidates.contains { $0 & bit != 0 }
     }
 
     var canCycleToolbarFilter: Bool {
@@ -3029,12 +4208,110 @@ extension NativeBoardModel {
     }
 
     func toggleCountFilter(_ number: Int) {
+        applyFilter(.count(number))
+    }
+
+    var candidateFilters: CandidateFilterState {
+        CandidateFilterState(digits: hintDigits, counts: countFilters, inverse: inverseFilter, preferred: preferredFilter)
+    }
+
+    var candidateFilterPreview: CandidateFilterState? {
+        guard canEdit, frozen == nil, let action = filterPreviewAction else { return nil }
+        let filters = candidateFilters
+        if filterHover != nil, case .digit(let digit, _, _) = action {
+            let additive = CandidateDigitFilters.isAdditive(NSEvent.modifierFlags)
+            return filters.applying(.digit(digit, additive: additive), preview: true)
+        }
+        return filters.applying(action, preview: true)
+    }
+
+    var candidateFilterPreviewLabeled: Bool {
+        showsFilterPreviewLabel && candidateFilterPreview != nil
+    }
+
+    func applyFilter(_ action: CandidateFilterAction) {
         guard frozen == nil, canEdit else { return }
+        if case .digit(let digit, _, _) = action, !(1...9).contains(digit) { return }
+        if case .count(let count) = action, count != 2 && count != 3 { return }
+        cancelFilterPreview()
+        let next = candidateFilters.applying(action)
         objectWillChange.send()
-        let added = countFilters.insert(number).inserted
-        if !added { countFilters.remove(number) }
-        let name = number == 2 ? "双值格" : "三值格"
-        showOperationMessage(added ? "筛选\(name)" : "已取消\(name)筛选")
+        switch action {
+        case .digit:
+            if hintRequests.source == .tabDigits { closeHint() }
+            hintDigits = next.digits
+            if inverseFilter != next.inverse { inverseFilter = next.inverse }
+            let selected = NativeBoardStatus.digits(next.digits)
+            showOperationMessage(selected.isEmpty ? "已清除数字筛选" : "筛选数字 \(selected)")
+        case .count(let count):
+            countFilters = next.counts
+            let name = count == 2 ? "双值格" : "三值格"
+            showOperationMessage(countFilters.contains(count) ? "筛选\(name)" : "已取消\(name)筛选")
+        case .prioritize:
+            break
+        }
+        preferredFilter = next.preferred
+    }
+
+    func hoverFilter(_ action: CandidateFilterAction, entered: Bool) {
+        if !entered {
+            if filterHover == action { cancelFilterPreview() }
+            return
+        }
+        guard canEdit, frozen == nil, tool == .play, filterKeyPress == nil, filterHover != action else { return }
+        cancelFilterPreview()
+        filterHover = action
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.filterHover == action, self.canEdit, self.frozen == nil, self.tool == .play else { return }
+            self.objectWillChange.send()
+            self.filterPreviewAction = action
+            self.showsFilterPreviewLabel = true
+        }
+        filterPreviewTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(550), execute: work)
+    }
+
+    func beginFilterKey(_ action: CandidateFilterAction, code: UInt16, at now: Int) {
+        guard canEdit, frozen == nil, filterKeyPress == nil else { return }
+        cancelFilterPreview()
+        filterKeyPress = (code, action, now)
+        if case .digit(let digit, _, _) = action, !canPreviewFilterDigit(digit) { return }
+        objectWillChange.send()
+        filterPreviewAction = action
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.filterKeyPress?.code == code else { return }
+            self.objectWillChange.send()
+            self.showsFilterPreviewLabel = true
+        }
+        filterPreviewTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
+    }
+
+    func endFilterKey(_ code: UInt16, at now: Int) -> Bool {
+        guard let press = filterKeyPress, press.code == code else { return false }
+        cancelFilterPreview()
+        if now - press.at < 250 {
+            if case .digit(let digit, let additive, let invert) = press.action {
+                keyboardFilter(digit, additive: additive, invert: invert)
+            } else {
+                applyFilter(press.action)
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    func cancelFilterPreview() -> Bool {
+        let wasVisible = filterPreviewAction != nil
+        let hadKey = filterKeyPress != nil
+        if wasVisible { objectWillChange.send() }
+        filterPreviewTimer?.cancel()
+        filterPreviewTimer = nil
+        filterHover = nil
+        filterKeyPress = nil
+        filterPreviewAction = nil
+        showsFilterPreviewLabel = false
+        return wasVisible || hadKey
     }
 
     func revealCandidates(all: Bool, active: Bool) {
@@ -3083,7 +4360,7 @@ extension NativeBoardModel {
     func fillSingles() {
         guard canEdit, frozen == nil else { return }
         finishPointer()
-        closeHint()
+        resetHint(keepingTechniqueCatalogue: choosingTechnique)
         let before = progress.current
         var config = solverConfig
         config.rules.removeAll { !["FULL_HOUSE", "NAKED_SINGLE", "HIDDEN_SINGLE"].contains($0.kind) }
@@ -3117,7 +4394,7 @@ extension NativeBoardModel {
             progress.current.board = page.board
             progress.boardUndo.append(before.board)
             progress.boardRedo.removeAll()
-            boardDidChange()
+            boardDidChange(feedback: .technique(nil))
         } catch { objectWillChange.send(); problem = error.localizedDescription }
     }
 }
@@ -3127,7 +4404,11 @@ extension NativeBoardModel {
     var transcriptionStatus: String? {
         guard transcribingChain, let batch = reading?.step.authoredConclusions else { return nil }
         let group = ["A", "B", "C", "D", "E", "F"][color]
-        return transcriptionProblem ?? "转录到涂鸦组 \(group)（\(batch.truths.count) 个真候选，\(batch.falses.count) 个假候选）。请选择或标记本组起点，再确认转录。"
+        if let transcriptionProblem { return transcriptionProblem }
+        if reading?.step.hasBoardAuthority(on: progress.current.board) == false {
+            return "转录到涂鸦组 \(group)。确认时将在本组起点下验证链边，记录成立的结论。"
+        }
+        return "转录到涂鸦组 \(group)（\(batch.truths.count) 个真候选，\(batch.falses.count) 个假候选）。请选择或标记本组起点，再确认转录。"
     }
 
     func cancelChainTranscription() {
@@ -3167,6 +4448,25 @@ extension NativeBoardModel {
         guard active == nil else { transcriptionProblem = "请先结束当前涂鸦手势。"; return false }
         finishPointer()
         let before = progress.current
+        if !reading.step.hasBoardAuthority(on: before.board) {
+            guard let path = before.chains.assembled(),
+                  path.premise?.isSatisfied(in: before, group: color) != false,
+                  path.confirmedInkSources(on: before.board, records: progress.extra?.inkLinkRecords ?? []) != nil,
+                  before.hypothesisBoard(group: color) != nil else {
+                transcriptionProblem = "请检查目标色组的起点和链边来源。"
+                return false
+            }
+            let source = HypothesisSource.chain(path)
+            let group = color
+            guard let deduction = before.prepareHypothesisDeduction(group: group, source: source, evaluate: { board, ink in
+                source.batch(on: board, group: group, ink: ink)
+            }), commitHypothesisDeduction(deduction, from: before, origin: .chain) else {
+                transcriptionProblem = "当前色组的起点和已有依据无法证实新的链结论。"
+                return false
+            }
+            closeHint()
+            return true
+        }
         guard let changed = batch.replacing(before.ink, group: color, board: before.board,
                                             width: Self.widths[inkWidth], light: authoredLight) else {
             transcriptionProblem = "请在目标涂鸦组标记同为圈或同为叉的有效起点。"
@@ -3181,5 +4481,793 @@ extension NativeBoardModel {
         gLastTap = nil
         commitAnnotation(before)
         return true
+    }
+}
+
+private final class HeldHypothesisInteraction {
+    let origin: BoardTool
+    var activeTool: BoardTool
+    var draft: HeldHypothesisDraft
+    var returnPreview: HeldReturnPreview?
+    var asking: Bool { returnPreview != nil }
+    var attentionAt: TimeInterval?
+    var preview: HeldHypothesisStep?
+    var tailProof: HeldTailProof? { draft.tailProof }
+    var projected: NativeBoardSnapshot? { draft.page.hypothesisBoard(group: draft.group) }
+    var newBatches: [HypothesisBatch] {
+        let original = Set((draft.original.hypothesisBatches ?? []).map(\.id))
+        return draft.page.activeHypothesisBatches(group: draft.group).filter { !original.contains($0.id) }
+    }
+
+    func groupInk(from page: BoardPage) -> InkToolState {
+        InkToolState(strokes: page.ink.strokes.filter { $0.group == draft.group })
+    }
+
+    func chainInk(from page: BoardPage) -> InkToolState {
+        tailProof == nil ? groupInk(from: page) : .init()
+    }
+
+    var startPress: BoardPress?
+    var pendingStart: (cell: Int, digit: Int, time: Int, work: DispatchWorkItem)?
+
+    init(page: BoardPage, origin: BoardTool, group: Int, boxColor: Int? = nil, chainColor: Int? = nil, usingInkBranch: Bool = false) {
+        self.origin = origin
+        activeTool = origin
+        draft = HeldHypothesisDraft(page: page, origin: origin, group: group, boxColor: boxColor, chainColor: chainColor, usingInkBranch: usingInkBranch)
+    }
+}
+
+extension NativeBoardModel {
+    var heldEvaluationPending: Bool { hypothesisConfirmation != nil }
+    var heldReturnPending: Bool { heldHypothesis?.asking == true }
+    var heldReturnPreview: HeldReturnPreview? { heldHypothesis?.returnPreview }
+    var heldReturnAttention: Bool { heldHypothesis?.attentionAt != nil }
+
+    func indicateHeldReturn() {
+        guard let held = heldHypothesis, held.asking else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = held.attentionAt, now - last < 0.45 { return }
+        objectWillChange.send()
+        held.attentionAt = now
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.25) { [weak self, weak held] in
+            guard let self, let held, self.heldHypothesis === held, held.attentionAt == now else { return }
+            self.objectWillChange.send()
+            held.attentionAt = nil
+        }
+    }
+    var heldSourceGroup: Int? { heldHypothesis?.draft.group }
+    var heldDrawingColor: Int? { heldHypothesis.map { $0.draft.color(for: $0.activeTool) } }
+    var heldStepPreviewed: Bool { heldHypothesis?.preview != nil }
+    var heldStepCanPreview: Bool {
+        guard let held = heldHypothesis, !held.asking else { return false }
+        if held.activeTool == .ink { return held.tailProof != nil && held.draft.verifiedTarget == nil || held.pendingStart != nil }
+        return held.draft.source(for: held.activeTool) != nil && held.projected != nil
+    }
+
+    private func cancelHypothesisConfirmation() {
+        heldHypothesis?.preview = nil
+        hypothesisConfirmation?.cancel()
+        hypothesisConfirmation = nil
+    }
+
+    private func chooseHeldColor(_ color: Int) {
+        guard let held = heldHypothesis, !held.asking, [.boxes, .chain].contains(held.activeTool),
+              color != held.draft.color(for: held.activeTool) else { return }
+        objectWillChange.send()
+        cancelHypothesisConfirmation()
+        held.draft.chooseColor(color, for: held.activeTool)
+    }
+
+    var interactionChainSession: ChainToolSession {
+        heldHypothesis?.draft.chainSession ?? chainSession
+    }
+
+    var interactionFrame: BoardFrame {
+        var display = frame
+        guard let held = heldHypothesis, frozen == nil else { return display }
+        let group = held.draft.group
+        if let pending = held.returnPreview {
+            // The receiving board still has the candidates that the temporary deductions filled or removed.
+            return BoardFrame(page: BoardPage(board: held.draft.original.board), visual: visual, colorMode: display.colorMode,
+                              general: generalOptions, hideSelection: true, hypothesisPalaceGroup: group,
+                              heldReturnPreview: pending, activeTool: held.activeTool, palette: group)
+        }
+        let working = held.draft.page
+        display.page = working
+        display.page.ink = held.groupInk(from: working)
+        display.erasedInk = nil
+        if let conditional = held.projected {
+            display.page.board = conditional
+            display.showCandidates = true
+        }
+        display.page.chains = held.draft.chains
+        display.page.boxes = held.draft.boxes
+        display.activeTool = held.activeTool
+        display.previewTool = held.activeTool == .chain ? .chain : nil
+        display.palette = held.draft.color(for: held.activeTool)
+        display.hypothesisPalaceGroup = group
+        display.inkProjection = nil
+        display.fadingInkProjection = nil
+        display.inkSources = []
+        display.boxStartPreview = nil
+        if held.activeTool == .boxes {
+            display.boxBaseAtoms = BoxStartExtraction.rectangleBaseAtoms(cells: display.page.boxes.groups[display.palette],
+                marks: display.page.boxes.candidateMarks[display.palette], board: display.page.board)
+        } else { display.boxBaseAtoms = [] }
+        display.answerDiagram = nil
+        display.hintIllustration = nil
+        display.preview = []
+        switch held.preview {
+        case .batch(let batch, _):
+            display.preview = batch.facts.sorted { $0.atom < $1.atom }.map {
+                .cell($0.atom / 10, digits: NativeBoardSnapshot.bit(UInt8($0.atom % 10)), removal: !$0.truth)
+            }
+        case .relation(_, let left, let right, _):
+            display.preview = (left.atoms + right.atoms).map { .cell($0 / 10, digits: NativeBoardSnapshot.bit(UInt8($0 % 10))) }
+        default:
+            if let proof = held.tailProof, held.activeTool == .ink {
+                display.preview = [.cell(proof.target / 10, digits: NativeBoardSnapshot.bit(UInt8(proof.target % 10)))]
+            }
+        }
+        if choosingTechnique {
+            display.preview = []
+            if !showingSolutionPath, !staleReasoning, namedCatalogue.source == display.page.board,
+               let cells = namedCatalogue.previewCells { display.preview = cells.map { .cell($0) } }
+        }
+        display.reference = nil
+        display.reviewBoard = nil
+        display.solution = nil
+        display.invalidChainRelations = []
+        display.chainRelations = [:]
+        display.inkChainTargets = []
+        display.preciseEndpoint = held.draft.chainSession.endpoint
+        display.erasing = held.draft.erasing
+        if held.activeTool == .chain {
+            let links = chainPreview(in: display.page, ink: held.tailProof == nil ? display.page.ink : .init(),
+                                     records: held.tailProof == nil ? reusableInkLinks : [])
+            display.chainRelations = links.relations
+            display.inkChainTargets = links.inkTargets
+        }
+        return display
+    }
+
+    private func borrowHypothesisTool(_ key: BoardTool) -> Bool {
+        guard hasHeldPreview, [.ink, .chain].contains(tool), [.ink, .chain, .boxes].contains(key), key != tool else { return false }
+        let held: HeldHypothesisInteraction
+        if let session = heldHypothesis {
+            guard !session.asking else { return true }
+            flushHypothesisStart()
+            held = session
+        } else {
+            finishPointer()
+            held = HeldHypothesisInteraction(page: progress.current, origin: tool,
+                group: palettes[.ink] ?? 0, chainColor: palettes[.chain] ?? 0)
+        }
+        guard key == .ink || held.projected != nil else {
+            let message = tool == .chain ? "先借用涂鸦，为当前链标记起点。" : "请先在当前涂鸦色组标记有效的假设起点。"
+            showOperationFeedback(generalOptions.localized(message), sound: .unavailable)
+            return true
+        }
+        objectWillChange.send()
+        if heldHypothesis == nil { heldHypothesis = held }
+        cancelHypothesisConfirmation()
+        held.startPress = nil
+        held.draft.cancelGesture()
+        if key == .ink, held.origin == .chain, held.draft.usesInkBranch {
+            if heldCanDeliver { requestHeldReturn(); return true }
+            held.draft = HeldHypothesisDraft(page: held.draft.original, origin: .chain, group: held.draft.group,
+                                             chainColor: held.draft.chainColor)
+        }
+        held.activeTool = key
+        return true
+    }
+
+    func requestHeldReturn() {
+        guard let held = heldHypothesis, !held.asking else { return }
+        flushHypothesisStart()
+        objectWillChange.send()
+        cancelHypothesisConfirmation()
+        held.startPress = nil
+        held.draft.cancelGesture()
+        if let delivery = heldDelivery { held.returnPreview = returnPreview(for: delivery, in: held) }
+        else { endHypothesis(acceptReleasedClick: false) }
+    }
+
+    func resolveHeldReturn(convert: Bool) {
+        guard heldReturnPending else { return }
+        if convert { deliverHeldHypothesis() }
+        else {
+            objectWillChange.send()
+            endHypothesis(acceptReleasedClick: false)
+        }
+    }
+
+    private enum HeldDelivery {
+        case facts([HypothesisBatch])
+        case condition(ChainPremise)
+        case edge(HeldTailProof, InkLinkRecord)
+    }
+
+    private var heldDelivery: HeldDelivery? {
+        guard let held = heldHypothesis, held.draft.original == progress.current else { return nil }
+        if held.draft.usesInkBranch {
+            let batches = held.newBatches
+            return batches.isEmpty ? nil : .facts(batches)
+        }
+        if held.origin == .chain {
+            if let proof = held.tailProof {
+                return held.draft.verifiedTarget.map { .edge(proof, $0) }
+            }
+            guard progress.current.chains.active != nil, let premise = ChainPremise(page: held.draft.page, group: held.draft.group),
+                  premise != progress.current.chains.activePremise else { return nil }
+            return .condition(premise)
+        }
+        return nil
+    }
+
+    var heldCanDeliver: Bool { heldDelivery != nil }
+
+    private func heldFactsLabel(_ facts: Set<HypothesisFact>) -> String {
+        let circles = facts.filter(\.truth).count
+        let labels = [(facts.count - circles, "%lld 个叉"), (circles, "%lld 个圈")].filter { $0.0 > 0 }
+            .map { String(format: generalOptions.localized($0.1), Int64($0.0)) }
+        if labels.count == 2 { return String(format: generalOptions.localized("%@和%@"), labels[0], labels[1]) }
+        return labels.first ?? ""
+    }
+
+    private func conditionLabel(_ strokes: [InkStroke]) -> String {
+        let starts = strokes.compactMap(HypothesisFact.init)
+        guard let first = starts.first else { return generalOptions.localized("尚未标记起点") }
+        let labels = InkStartMerge.label(starts.map(\.atom).sorted())
+        let format = first.truth ? (starts.count == 1 ? "%@ 为真" : "%@ 至少一真") : "%@ 为假"
+        return String(format: generalOptions.localized(format), labels)
+    }
+
+    private func heldConditionLabel(_ held: HeldHypothesisInteraction) -> String {
+        conditionLabel(held.draft.page.ink.strokes.filter { $0.group == held.draft.group && $0.start })
+    }
+
+    var currentChainCondition: String? {
+        guard !inHeldHypothesis, tool == .chain, let premise = progress.current.chains.displayedPremise else { return nil }
+        return generalOptions.localized("当前链假设") + "　" + conditionLabel(premise.starters)
+    }
+
+    var heldStatusSummary: String? {
+        guard let held = heldHypothesis else { return nil }
+        let group = String(UnicodeScalar(65 + held.draft.group)!)
+        let owner = held.draft.usesInkBranch ? String(format: generalOptions.localized("涂鸦 %@ 组假设"), group) : generalOptions.localized("当前链假设")
+        return owner + "　" + heldConditionLabel(held)
+    }
+
+    var heldReturnSummary: String? { heldReturnPreview?.title }
+
+    private func returnPreview(for delivery: HeldDelivery, in held: HeldHypothesisInteraction) -> HeldReturnPreview {
+        switch delivery {
+        case .facts(let batches):
+            let facts = Set(batches.flatMap(\.facts))
+            let title = String(format: generalOptions.localized("将 %@ 交回涂鸦 %@ 组？"),
+                               heldFactsLabel(facts), String(UnicodeScalar(65 + held.draft.group)!))
+            return .init(title: title, detail: HeldReturnPreview.markList(facts), targets: .marks(facts))
+        case .condition(let premise):
+            let previous = held.draft.original.chains.activePremise
+            let facts = Set(premise.newBatches(since: previous).flatMap(\.facts))
+            let starts = Set(premise.starters.compactMap(HypothesisFact.init))
+            let changed = previous?.group != premise.group || Set((previous?.starters ?? []).compactMap(HypothesisFact.init)) != starts
+            let detail = [conditionLabel(premise.starters), HeldReturnPreview.markList(facts)].filter { !$0.isEmpty }.joined(separator: "　")
+            return .init(title: generalOptions.localized("留为当前链的条件？"), detail: detail,
+                         targets: .condition(starters: changed ? starts : [], marks: facts))
+        case .edge(_, let record):
+            let strength = generalOptions.localized(record.basis.strong ? "强链" : "弱链")
+            let title = String(format: generalOptions.localized("将 %@ 接回当前链尾？"), strength)
+            return .init(title: title, detail: record.basis.endpoints, targets: .edge(record.basis))
+        }
+    }
+
+    func deliverHeldHypothesis() {
+        guard let held = heldHypothesis, canEdit, frozen == nil, !recorder.document.completed, let delivery = heldDelivery else { return }
+        let previous = progress, previousRecording = recorder!, wasDirty = dirty
+        let title: String
+        let batches: [HypothesisBatch]
+        switch delivery {
+        case .facts(let accepted):
+            title = "转换到涂鸦 " + String(UnicodeScalar(65 + held.draft.group)!) + " 组"
+            batches = accepted
+        case .condition(let premise):
+            title = "本链条件　" + heldConditionLabel(held)
+            batches = premise.newBatches(since: held.draft.original.chains.activePremise)
+        case .edge(_, let record):
+            title = "接入" + record.basis.endpoints
+            batches = record.hypothesisProof ?? []
+        }
+        do {
+            func capture(_ frame: BoardFrame, _ explanation: String) throws -> NativeReplayFrame {
+                var evidence = try NativeReplayFrame.capture(frame, kind: "proof", label: title, text: explanation, freeze: true)
+                evidence.phase = "evidence"
+                evidence.page = previous.current
+                evidence.branchPage = previous.current
+                return evidence
+            }
+            var frames = try batches.map { batch in
+                guard let frame = batch.proofFrame(in: held.draft.page, visual: visual, general: generalOptions) else {
+                    throw BoardFileError.invalid
+                }
+                return try capture(frame, batch.proofDescription)
+            }
+            objectWillChange.send()
+            switch delivery {
+            case .edge(let proof, let record):
+                var chains = progress.current.chains
+                chains.nextStrong = true
+                chains.append(.init(atoms: [proof.target], color: color), group: color,
+                              inkOrigin: .init(recordID: record.id, confirmedBoard: progress.current.board))
+                guard chains != progress.current.chains, commitInkLinks([record], chains: chains, evidence: frames) else { return }
+                endHypothesis(acceptReleasedClick: false)
+                showOperationMessage(title)
+                return
+            case .facts(var accepted):
+                progress.prepareIndependentInkHistory()
+                var sequence = progress.latestHypothesisSequence
+                for i in accepted.indices {
+                    sequence += 1
+                    accepted[i].sequence = sequence
+                }
+                progress.hypothesisSequence = sequence
+                progress.recordHypothesis(.batches(accepted), origin: held.origin)
+            case .condition(let premise):
+                if frames.isEmpty {
+                    var picture = BoardFrame(page: premise.page(on: progress.current.board), visual: visual, general: generalOptions,
+                                             activeTool: .ink, palette: premise.group)
+                    picture.page.chains = previous.current.chains
+                    picture.hypothesisPalaceGroup = premise.group
+                    frames = [try capture(picture, title)]
+                }
+                guard progress.current.chains.setActivePremise(premise) else { return }
+                progress.chainHistory.record(previous.current.chains)
+            }
+            proofFrames = frames
+            actionLabel = title
+            dirty = true
+            try save()
+            timeline.observe(progress.current, proof: reading?.id)
+            invalidateHintSourceIfNeeded()
+            endHypothesis(acceptReleasedClick: false)
+            showOperationMessage(title)
+        } catch {
+            progress = previous
+            recorder = previousRecording
+            proofFrames = []
+            appliedPreview = nil
+            actionLabel = nil
+            dirty = wasDirty
+            problem = error.localizedDescription
+        }
+    }
+
+    private func endHypothesis(acceptReleasedClick: Bool = true) {
+        guard let held = heldHypothesis else { return }
+        cancelHypothesisConfirmation()
+        if acceptReleasedClick { flushHypothesisStart() }
+        held.pendingStart?.work.cancel()
+        held.pendingStart = nil
+        heldHypothesis = nil
+    }
+
+    private func handleHypothesisPress(_ point: CGPoint, button: BoardButton, modifiers: BoardModifiers,
+                                       at now: Int, geometry: BoardGeometry) -> Bool {
+        guard let held = heldHypothesis else { return false }
+        guard !held.asking else { return true }
+        cancelHypothesisConfirmation()
+        objectWillChange.send()
+        let flags = modifiers.subtracting(.option)
+        if held.activeTool == .ink {
+            if button == .left {
+                held.startPress = BoardPress(at: now, point: point, button: button, modifiers: flags,
+                    cell: geometry.cell(at: point), digit: geometry.visibleDigit(at: point, board: progress.current.board))
+            }
+            return true
+        }
+        guard held.activeTool == .chain || held.activeTool == .boxes else { return true }
+        guard let board = held.projected else {
+            showOperationFeedback("请先在当前色组标记有效的假设起点。", sound: .unavailable)
+            return true
+        }
+        held.draft.press(point, button: button, modifiers: flags, at: now, geometry: geometry,
+                         tool: held.activeTool, board: board, interval: interval, deleteGroup: heldGroup)
+        return true
+    }
+
+    private func handleHypothesisRelease(_ point: CGPoint, button: BoardButton, at now: Int,
+                                         geometry: BoardGeometry) -> Bool {
+        guard let held = heldHypothesis else { return false }
+        guard !held.asking else { return true }
+        objectWillChange.send()
+        if held.activeTool == .ink {
+            defer { held.startPress = nil }
+            guard let press = held.startPress, button == .left, press.button == button,
+                  let cell = press.cell, let digit = press.digit, geometry.cell(at: point) == cell,
+                  geometry.visibleDigit(at: point, board: progress.current.board) == digit,
+                  hypot(press.point.x - point.x, press.point.y - point.y) < 4 else { return true }
+            if let pending = held.pendingStart, pending.cell == cell, pending.digit == digit,
+               (0...interval).contains(now - pending.time) {
+                pending.work.cancel()
+                held.pendingStart = nil
+                recordHypothesisStart(cell: cell, digit: digit, cross: true)
+            } else {
+                flushHypothesisStart()
+                if press.modifiers.contains(.shift) {
+                    recordHypothesisStart(cell: cell, digit: digit, cross: true)
+                } else {
+                    let work = DispatchWorkItem { [weak self, weak held] in
+                        guard let self, let held, self.heldHypothesis === held else { return }
+                        self.flushHypothesisStart()
+                    }
+                    held.pendingStart = (cell, digit, now, work)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(interval + 1), execute: work)
+                }
+            }
+        } else if let board = held.projected {
+            held.draft.release(point, button: button, geometry: geometry, board: board,
+                               ink: held.chainInk(from: held.draft.page), records: held.tailProof == nil ? reusableInkLinks : [])
+        }
+        return true
+    }
+
+    private func flushHypothesisStart() {
+        guard let held = heldHypothesis, let pending = held.pendingStart else { return }
+        pending.work.cancel()
+        held.pendingStart = nil
+        if held.origin == .chain, let proof = HeldTailProof(original: held.draft.original, target: pending.cell * 10 + pending.digit, group: held.draft.group) {
+            objectWillChange.send()
+            held.draft.selectTarget(proof)
+            showOperationMessage("假设 " + InkStartMerge.label(proof.tail) + " 为假，验证 " + InkStartMerge.label([proof.target]) + " 为真")
+        } else { recordHypothesisStart(cell: pending.cell, digit: pending.digit, cross: false) }
+    }
+
+    private func recordHypothesisStart(cell: Int, digit: Int, cross: Bool) {
+        guard let held = heldHypothesis else { return }
+        guard held.tailProof == nil else { return }
+        let stroke = InkStroke(kind: cross ? .cross : .circle, group: held.draft.group,
+                               width: Self.widths[inkWidth], cell: cell, digit: digit,
+                               light: lightPrimaryTools.contains(.ink) ? true : nil)
+        cancelHypothesisConfirmation()
+        objectWillChange.send()
+        if !held.draft.toggleStarter(stroke) {
+            showOperationFeedback("此候选无法加入当前假设起点。", sound: .unavailable)
+        }
+    }
+
+    func heldDraftHistoryAvailable(redo: Bool) -> Bool? {
+        guard let held = heldHypothesis else { return nil }
+        guard !held.asking else { return false }
+        return redo ? held.draft.canRedo : held.preview != nil || heldEvaluationPending || held.pendingStart != nil || held.draft.canUndo
+    }
+
+    func performHeldDraftHistory(redo: Bool) -> Bool {
+        guard let held = heldHypothesis else { return false }
+        guard !held.asking else { return true }
+        flushHypothesisStart()
+        objectWillChange.send()
+        if !redo && (held.preview != nil || heldEvaluationPending) { cancelHypothesisConfirmation(); return true }
+        cancelHypothesisConfirmation()
+        held.draft.undo(redo: redo)
+        return true
+    }
+
+    private func previewHeld(_ step: HeldHypothesisStep, in held: HeldHypothesisInteraction) {
+        objectWillChange.send()
+        held.preview = step
+        let detail: String
+        switch step {
+        case .batch(let batch, let technique): detail = technique + "，" + heldFactsLabel(batch.facts)
+        case .relation(_, let left, let right, let strong):
+            detail = left.label + " 与 " + right.label + (strong ? " 构成强链" : " 构成弱链")
+        case .target(let record): detail = record.basis.endpoints
+        }
+        showOperationMessage(detail + "，再次回车确认")
+    }
+
+    @discardableResult
+    func previewHeldSelection(_ step: NativeHintStep, on board: NativeBoardSnapshot) -> Bool {
+        guard let held = heldHypothesis, !held.asking, held.projected == board, held.draft.original == progress.current,
+              var source = held.draft.source(for: held.activeTool), step.hasBoardAuthority(on: board),
+              step.applying(to: board) != nil else { return false }
+        if case .boxSelection(let boxes) = source { source = .boxSelection(boxes.participating(in: step, on: board)) }
+        let page = held.draft.page, group = held.draft.group
+        let marks = page.ink.strokes.filter { $0.group == group }
+        let starts = Set(marks.filter(\.start).compactMap(HypothesisFact.init))
+        let premises = Set(marks.filter { !$0.start && !$0.witness }.compactMap(HypothesisFact.init))
+        let answer = step.authoredConclusions ?? HypothesisSource.conclusions(of: step)
+        let facts = Set(answer.truths.map { HypothesisFact(atom: $0, truth: true) } + answer.falses.map { HypothesisFact(atom: $0, truth: false) })
+            .subtracting(starts).subtracting(premises).filter { InkLinkBasis.present($0.atom, on: board) }
+        guard !facts.isEmpty else { return false }
+        var batch = HypothesisBatch(group: group, source: source, board: page.board, starts: starts,
+                                    supports: [.init(premises: premises, conclusions: facts)])
+        batch.inputBoard = board
+        cancelHypothesisConfirmation()
+        previewHeld(.batch(batch, step.technique.name), in: held)
+        return true
+    }
+
+    private func confirmHeldHypothesis() {
+        guard let held = heldHypothesis, !held.asking, held.draft.original == progress.current,
+              hypothesisConfirmation == nil else { return }
+        flushHypothesisStart()
+        if let preview = held.preview {
+            objectWillChange.send()
+            held.preview = nil
+            switch preview {
+            case .batch(var batch, let technique):
+                batch.techniqueName = technique
+                batch.sequence = max(progress.latestHypothesisSequence, held.draft.page.hypothesisBatches?.map(\.sequence).max() ?? 0) + 1
+                batch.width = Self.widths[inkWidth]
+                batch.light = lightPrimaryTools.contains(.ink) ? true : nil
+                held.draft.accept(batch, from: held.activeTool)
+                showOperationMessage("已在假设盘面确认 " + heldFactsLabel(batch.facts))
+            case .relation(let relation, _, _, let strong):
+                held.draft.confirm(relation)
+                showOperationMessage("已在假设盘面确认这条" + (strong ? "强链" : "弱链"))
+            case .target(let record):
+                held.draft.confirmTarget(record)
+                showOperationMessage("链尾关系已证实，可转换接回原链。")
+            }
+            return
+        }
+        if let proof = held.tailProof, held.activeTool == .ink {
+            guard held.draft.verifiedTarget == nil, let record = proof.verifiedRecord(on: held.draft.page) else {
+                showOperationFeedback("当前推导还不能证明所选候选为真。", sound: .unavailable)
+                return
+            }
+            previewHeld(.target(record), in: held)
+            return
+        }
+        guard let board = held.projected, let source = held.draft.source(for: held.activeTool) else { return }
+        let page = held.draft.page, draft = held.draft, group = draft.group, activeTool = held.activeTool
+        let records = held.tailProof == nil ? reusableInkLinks : []
+        let config = solverConfig
+        let operation = BlockOperation()
+        hypothesisConfirmation = operation
+        objectWillChange.send()
+        operation.addExecutionBlock { [weak self, weak held, weak operation] in
+            guard let operation, !operation.isCancelled else { return }
+            let result = draft.step(for: source, on: board, config: config, cancelled: { operation.isCancelled })
+            DispatchQueue.main.async {
+                guard let self, self.hypothesisConfirmation === operation else { return }
+                self.objectWillChange.send()
+                self.hypothesisConfirmation = nil
+                guard let held, self.heldHypothesis === held, !held.asking, self.canEdit, self.frozen == nil,
+                      self.progress.current == draft.original, held.draft.page == page, held.draft.group == group,
+                      held.activeTool == activeTool, held.draft.source(for: activeTool) == source, self.solverConfig == config,
+                      (held.tailProof == nil ? self.reusableInkLinks : []) == records else { return }
+                guard let result else {
+                    self.showOperationFeedback("当前假设下没有可新增的已验证结论。", sound: .unavailable)
+                    return
+                }
+                self.previewHeld(result, in: held)
+            }
+        }
+        Self.heldAnalysisQueue.addOperation(operation)
+    }
+
+    private static let heldAnalysisQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "HoDoKu.Hypothesis"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+}
+
+extension NativeBoardModel {
+    struct BoxTransfer {
+        var choices: [BoxStartExtraction]
+        var index = 0
+        var target: Int
+        var replaces = false
+        var selected: BoxStartExtraction { choices[index] }
+    }
+
+    var boxTransferConflict: Bool {
+        guard let draft = boxTransfer else { return false }
+        let old = progress.current.ink.strokes.filter { $0.start && $0.group == draft.target }
+        guard !old.isEmpty else { return false }
+        return old.contains { $0.kind != draft.selected.kind } ||
+            Set(old.compactMap { mark -> Int? in
+                guard let cell = mark.cell, let digit = mark.digit else { return nil }
+                return cell * 10 + digit
+            }) != draft.selected.atoms
+    }
+
+    func selectBoxTransfer(_ index: Int) {
+        guard let draft = boxTransfer, draft.choices.indices.contains(index) else { return }
+        objectWillChange.send()
+        boxTransfer?.index = index
+        boxTransfer?.replaces = false
+        describeBoxTransfer()
+    }
+
+    var emptyBoxTransferTarget: Int? {
+        guard boxTransferConflict else { return nil }
+        let used = Set(progress.current.ink.strokes.filter(\.start).map(\.group))
+        return AnnotationPalette.names.indices.first { !used.contains($0) }
+    }
+
+    func allowBoxTransferReplacement() {
+        guard boxTransferConflict else { return }
+        objectWillChange.send()
+        boxTransfer?.replaces = true
+        describeBoxTransfer()
+    }
+
+    private func describeBoxTransfer() {
+        guard let draft = boxTransfer else { return }
+        let meaning = draft.selected.kind == .cross ? "候选为假" : "至少一真"
+        let name = AnnotationPalette.names[draft.target]
+        let prefix = draft.replaces ? "替换" : "转到"
+        showOperationMessage("\(draft.selected.label)，\(meaning)，\(prefix)\(name)组起点")
+    }
+
+    private var selectedInkTransfer: InkLinkRecord? {
+        guard tool == .ink else { return nil }
+        let page = progress.current
+        if let record = inspectedInkLink {
+            guard reusableInkLinks.contains(record), !record.needsReview(on: page.board),
+                  (record.basis.left + record.basis.right).allSatisfy({ InkLinkBasis.present($0, on: page.board) })
+            else { return nil }
+            return record
+        }
+        if let recent = recentBoxLink, recent.board == page.board, recent.ink == page.ink,
+           recent.record.basis.groups == [color] { return recent.record }
+        return nil
+    }
+
+    private func transferInkRelation(_ record: InkLinkRecord) {
+        guard inspectedInkLink == record || pendingInkTransfer == record else {
+            pendingInkTransfer = record
+            showOperationMessage(record.basis.endpoints + "，转换到自由链")
+            return
+        }
+        let group = palettes[.chain] ?? 0
+        var chains = progress.current.chains
+        let left = ChainToolNode(atoms: record.basis.left, color: group)
+        let right = ChainToolNode(atoms: record.basis.right, color: group)
+        let tail = chains.active.flatMap { chains.paths[$0].nodes.last?.atoms }
+        if tail != left.atoms && tail != right.atoms { chains.startSegment(at: left) }
+        chains.nextStrong = record.basis.strong
+        chains.append(tail == right.atoms ? left : right, group: group,
+                      inkOrigin: .init(recordID: record.id, confirmedBoard: progress.current.board))
+        guard chains != progress.current.chains, commitInkLinks([record], chains: chains) else { return }
+        chooseTool(.chain)
+        showOperationMessage("已接入" + record.basis.title)
+    }
+
+    @discardableResult
+    func performAnnotationAction() -> Bool {
+        if inHeldHypothesis {
+            guard !heldReturnPending, heldCanDeliver else { return false }
+            deliverHeldHypothesis()
+            return true
+        }
+        if mergedInkLinkPreview != nil { return true }
+        let offers = inkStartMergeOffers
+        if offers.isEmpty {
+            guard canConvertAnnotations else { return false }
+            convertAnnotations()
+        } else if offers.count == 1, !canConvertAnnotations {
+            return adoptInkStartMerge(offers[0])
+        } else {
+            showingAnnotationChoices = true
+        }
+        return true
+    }
+
+    var canConvertAnnotations: Bool {
+        guard canEdit, frozen == nil, !choosingTechnique, !recorder.document.completed else { return false }
+        if hasHeldPreview || inHeldHypothesis { return !heldReturnPending && heldCanDeliver }
+        if transcribingChain || selectedInkTransfer != nil { return true }
+        if tool == .ink { return mergedInkLinkPreview == nil && mergedInkLinkBasis != nil }
+        if tool == .chain { return reading?.step.authoredConclusions != nil || !chainSession.inkReview.isEmpty }
+        return tool == .boxes && (!progress.current.boxes.candidateMarks[color].isEmpty || progress.current.boxes.groups[color].count >= 4)
+    }
+
+    func convertAnnotations() {
+        guard canConvertAnnotations else { return }
+        if inHeldHypothesis { deliverHeldHypothesis(); return }
+        if transcribingChain { _ = enterChainTranscription(prepare: false); return }
+        if let record = selectedInkTransfer { transferInkRelation(record); return }
+        if tool == .ink, let basis = mergedInkLinkBasis {
+            guard mergedInkLinkPreview == nil else { return }
+            finishPointer()
+            let page = progress.current
+            guard mergedInkLinkBasis == basis else { return }
+            objectWillChange.send()
+            pendingMergedInkLink = InkLinkRecord(basis: basis, board: page.board, reusable: true,
+                                                archive: InkLinkRecord.archivedStrokes(for: basis, in: page.ink))
+            return
+        }
+        if tool == .chain {
+            if chainSession.inkReview.count == 1, let record = chainSession.inkReview.first {
+                _ = confirmInkLink(record)
+            } else if !enterChainTranscription(prepare: true) {
+                showOperationMessage("请选择要接入的关系")
+            }
+            return
+        }
+        finishPointer()
+        let page = progress.current
+        let marks = page.boxes.candidateMarks[color]
+        if marks.isEmpty, page.boxes.groups[color].count == 4 {
+            showOperationFeedback(generalOptions.localized("请先双击标出矩形的两个基础数"), sound: .unavailable)
+            return
+        }
+        if let draft = boxTransfer {
+            guard !boxTransferConflict || draft.replaces else {
+                showOperationFeedback(generalOptions.localized("目标色组已有起点，请选择其他色组或替换起点"), sound: .unavailable)
+                return
+            }
+            var ink = page.ink
+            let result = draft.selected
+            let previous = ink.strokes.filter { $0.group == draft.target && $0.cell != nil }
+            let same = previous.contains(where: \.start) && !boxTransferConflict
+            var proof = same ? (ink.proofs[draft.target] ?? []) : []
+            let inputs = marks.sorted().map {
+                InkStroke(kind: .circle, group: color, width: Self.widths[inkWidth], cell: $0 / 10, digit: $0 % 10)
+            }
+            if !same {
+                // Preserve ordinary handwriting as drawings. Its old branch assertions
+                // cannot participate in the new assumption or appear as its evidence.
+                let geometry = lastGeometry ?? BoardGeometry(bounds: CGRect(x: 0, y: 0, width: 900, height: 900))
+                let drawings = previous.filter { !$0.start && !$0.witness && $0.hypothesisDerived != true }.flatMap { mark in
+                    mark.paths(geometry).map { path in
+                        InkStroke(kind: .line, group: mark.group, width: mark.width,
+                                  points: path.map(geometry.normalized), light: mark.light)
+                    }
+                }
+                ink.strokes.removeAll { $0.group == draft.target && $0.cell != nil }
+                ink.strokes += drawings
+                ink.strokes += result.atoms.sorted().map {
+                    InkStroke(kind: result.kind, group: draft.target, width: Self.widths[inkWidth], cell: $0 / 10,
+                              digit: $0 % 10, start: true, ownsProof: true)
+                }
+            } else {
+                for i in ink.strokes.indices where ink.strokes[i].group == draft.target && ink.strokes[i].start {
+                    ink.strokes[i].ownsProof = true
+                }
+            }
+            for input in inputs where !proof.contains(input) { proof.append(input) }
+            ink.proofs[draft.target] = proof
+            ink.consumedGroups.insert(draft.target)
+            let explanation = "\(result.label)：\(InkStartMerge.label(result.atoms.sorted()))，" +
+                (result.kind == .cross ? "候选为假" : "至少一个为真")
+            guard ink == page.ink || commitInkAnswer(.init(ink: ink, board: page.board, step: nil, stage: nil),
+                                                      from: page, explanation: explanation) else { return }
+            boxTransfer = nil
+            palettes[.ink] = draft.target
+            chooseTool(.ink)
+            if result.kind == .circle, result.atoms.count == 2, let first = result.atoms.min(),
+               let basis = InkLinkBasis.collect(in: ink, on: page.board, from: [first]).first(where: {
+                   $0.rule == .circleStarts && $0.groups == [draft.target] && Set($0.left + $0.right) == result.atoms
+               }) {
+                recentBoxLink = (page.board, progress.current.ink, InkLinkRecord(basis: basis, board: page.board, reusable: false, archive: proof))
+            }
+            showOperationMessage(String(format: generalOptions.localized("已记入%@组起点"), generalOptions.localized(AnnotationPalette.names[draft.target])))
+            return
+        }
+        let group = color, identity = UUID()
+        transferRequest = identity
+        transferUniqueness.request(for: page.board) {}
+        transferUniqueness.whenResolvedForReasoning { [weak self] solution in
+            guard let self, self.transferRequest == identity, self.canConvertAnnotations, self.tool == .boxes,
+                  !self.hasHeldPreview, self.color == group, self.progress.current == page else { return }
+            self.transferRequest = nil
+            let options = BoxStartExtraction.choices(cells: page.boxes.groups[group], marks: marks,
+                                                     board: page.board, solution: solution)
+            guard !options.isEmpty else {
+                self.showOperationFeedback(self.generalOptions.localized("所标候选未通过起点验证"), sound: .noResults)
+                return
+            }
+            self.objectWillChange.send()
+            self.boxTransfer = BoxTransfer(choices: options, target: self.palettes[.ink] ?? 0)
+            self.describeBoxTransfer()
+        }
     }
 }

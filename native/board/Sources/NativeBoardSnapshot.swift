@@ -24,7 +24,7 @@ struct NativeBoardSnapshot: Codable, Equatable {
 
     static func bit(_ digit: UInt8) -> UInt16 { 1 << (digit - 1) }
 
-    private static let peers: [[Int]] = (0..<81).map { cell in
+    static let peers: [[Int]] = (0..<81).map { cell in
         (0..<81).filter { other in
             other != cell
                 && (other / 9 == cell / 9 || other % 9 == cell % 9
@@ -90,12 +90,19 @@ struct BoardPage: Codable, Equatable {
     var ink = InkToolState()
     var chains = ChainToolState()
     var boxes = BoxToolState()
+    var hypothesisBatches: [HypothesisBatch]?
 }
 
 struct AnnotationHistory<Value: Codable & Equatable>: Codable, Equatable {
     var undo: [Value] = []
     var redo: [Value] = []
-    mutating func record(_ before: Value) {
+    var hypothesis: HypothesisHistory?
+    mutating func record(_ before: Value, hypothesisEdit: HypothesisEdit? = nil) {
+        hypothesis?.redo.removeAll()
+        if let hypothesisEdit {
+            if hypothesis == nil { hypothesis = HypothesisHistory() }
+            hypothesis?.undo[undo.count] = hypothesisEdit
+        }
         undo.append(before)
         redo.removeAll()
     }
@@ -123,9 +130,28 @@ struct BoardProgress: Codable, Equatable {
     var chainHistory = AnnotationHistory<ChainToolState>()
     var boxHistory = AnnotationHistory<BoxToolState>()
     var extra: NativeGameContext?
+    var hypothesisSequence: Int?
+    var colorHypothesisHistory: HypothesisHistory?
+
+    mutating func discardInkLinkRecords() {
+        extra?.inkLinkRecords = nil
+        current.chains.removeRecordedInkEdges()
+        for i in chainHistory.undo.indices { chainHistory.undo[i].removeRecordedInkEdges() }
+        for i in chainHistory.redo.indices { chainHistory.redo[i].removeRecordedInkEdges() }
+    }
 
     mutating func resizeCandidateMarks(to width: CGFloat) -> Bool {
         var changed = current.ink.resizeCandidateMarks(to: width)
+        if let batches = current.hypothesisBatches {
+            for i in batches.indices where batches[i].width != width {
+                current.hypothesisBatches?[i].width = width
+                changed = true
+            }
+        }
+        inkHistory.hypothesis?.resizeCandidateMarks(to: width)
+        chainHistory.hypothesis?.resizeCandidateMarks(to: width)
+        boxHistory.hypothesis?.resizeCandidateMarks(to: width)
+        colorHypothesisHistory?.resizeCandidateMarks(to: width)
         // Undo and redo restore marks at the currently chosen width.
         for i in inkHistory.undo.indices {
             if inkHistory.undo[i].resizeCandidateMarks(to: width) { changed = true }
@@ -137,6 +163,16 @@ struct BoardProgress: Codable, Equatable {
     }
 
     func validate() throws {
+        let batches = current.hypothesisBatches ?? []
+        guard (hypothesisSequence ?? 0) >= 0, (hypothesisSequence ?? 0) < Int.max,
+              Set(batches.map(\.id)).count == batches.count,
+              batches.allSatisfy({ $0.sequence >= 0 && $0.sequence <= (hypothesisSequence ?? Int.max) })
+        else { throw BoardFileError.invalid }
+        for batch in batches { try batch.validate() }
+        try inkHistory.hypothesis?.validate(undoCount: inkHistory.undo.count, redoCount: inkHistory.redo.count)
+        try chainHistory.hypothesis?.validate(undoCount: chainHistory.undo.count, redoCount: chainHistory.redo.count)
+        try boxHistory.hypothesis?.validate(undoCount: boxHistory.undo.count, redoCount: boxHistory.redo.count)
+        try colorHypothesisHistory?.validate(undoCount: markUndo.count, redoCount: markRedo.count)
         try current.ink.validate()
         try current.chains.validate()
         try current.boxes.validate()
@@ -146,6 +182,9 @@ struct BoardProgress: Codable, Equatable {
         guard version == 3 else { throw BoardFileError.version }
         if let cell = extra?.activeCell, !(0..<81).contains(cell) { throw BoardFileError.invalid }
         for point in extra?.savePoints ?? [] { try point.progress.validate() }
+        let linkRecords = extra?.inkLinkRecords ?? []
+        guard Set(linkRecords.map(\.id)).count == linkRecords.count else { throw BoardFileError.invalid }
+        for record in linkRecords { try record.validate() }
         try current.board.validate()
         for board in boardUndo + boardRedo { try board.validate() }
         for marks in [current.marks] + markUndo + markRedo {
@@ -310,6 +349,7 @@ final class NativeBoardStore {
                 : try decoder.decode(BoardProgress.self, from: data)
             progress.version = 3
             try progress.validate()
+            progress.current.refreshHypothesisInk()
             try checkRecording(recording, progress)
             return (progress, recording)
         } catch { throw BoardFileError.invalid }

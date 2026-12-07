@@ -24,8 +24,110 @@ enum InkReasoningChecks {
         try contradiction()
         consensusAndCompletion()
         rectangleEvidence()
+        bugSelection()
         projection()
+        try startMerges()
         print("PASS P reasoning: G start roles, circle/cross transaction, shared outline invalidation, batch fill/delete, refutation, persistent OR source, consensus and authored completion")
+    }
+
+    private static func bugSelection() {
+        // Regression library 0610, with both pre-eliminations restored (BUG+3).
+        let puzzle = "195324687407865901680179000750936018906518370318247569269751843570080190801090700"
+        let values = puzzle.utf8.map { $0 - 48 }
+        let solved = "195324687437865921682179435754936218926518374318247569269751843573482196841693752".utf8.map { $0 - 48 }
+        var board = empty
+        board.values = values
+        board.fixed = values.map { $0 != 0 }
+        board.candidates = values.indices.map { values[$0] == 0 ? board.legalMask(at: $0) : 0 }
+        let correct: Set<Int> = [252, 262, 802]
+        check(InkUniqueness.verifiesBUG(correct, on: board, uniqueSolution: solved), "complete player-selected BUG+3")
+        check(!InkUniqueness.verifiesBUG([252], on: board, uniqueSolution: solved), "missing selections stay unresolved")
+        check(!InkUniqueness.verifiesBUG([253, 262, 802], on: board, uniqueSolution: solved), "bivalue cells alone do not prove BUG")
+        check(!InkUniqueness.verifiesBUG(correct, on: board, uniqueSolution: nil), "original givens must prove uniqueness")
+        board.candidates[25] &= ~NativeBoardSnapshot.bit(solved[25])
+        check(!InkUniqueness.verifiesBUG(correct, on: board, uniqueSolution: solved), "a broken candidate state cannot produce proved starts")
+    }
+
+    static func startMerges() throws {
+        let board = empty
+        let a = 465, b = 484, c = 396, x = 29, y = 58, extra = 132
+        func stroke(_ atom: Int, _ kind: InkStroke.Kind, group: Int, start: Bool) -> InkStroke {
+            mark(atom / 10, atom % 10, kind, start: start, group: group)
+        }
+        func basis(_ atoms: [Int]) -> InkToolState {
+            InkToolState(strokes: atoms.map { stroke($0, .circle, group: 0, start: true) })
+        }
+        func offers(_ ink: InkToolState, _ destination: Int = 1, _ proof: NativeLogicalStep? = nil) -> [InkStartMerge.Offer] {
+            InkStartMerge.offers(for: .init(board: board, ink: ink, destination: destination, proof: proof))
+        }
+
+        var ink = basis([a, b, c])
+        ink.strokes += [stroke(a, .cross, group: 1, start: true), stroke(c, .cross, group: 1, start: false)]
+        let original = ink
+        let proposals = offers(ink)
+        check(proposals.count == 1 && proposals[0].result == [a, b] && proposals[0].branches == [1],
+              "orange A or B or C with purple not A implying not C offers A or B")
+        var alternateSource = ink
+        alternateSource.strokes += [a, b, c].map { stroke($0, .circle, group: 2, start: true) }
+        check(offers(alternateSource) == proposals, "the same result from different sources still needs just one click")
+        check(offers(ink, 0).isEmpty, "manual merge appears in the supporting color")
+        let adopted = InkStartMerge.adopted(proposals[0], in: ink, destination: 1, width: 0.005, light: nil)
+        check(adopted.strokes.filter { $0.group == 0 } == Array(original.strokes.prefix(3)),
+              "the original orange group remains live")
+        check(adopted.proofs[1] == original.strokes && adopted.strokes.suffix(2).allSatisfy {
+            $0.group == 1 && $0.start && $0.kind == .circle && $0.ownsProof == true
+        }, "the purple result owns both colors of old proof ink")
+        check(InkProofPreview.sources(in: adopted, tool: .ink, inkGroup: 1, optionOrMiddle: true,
+                                      displayingStep: false).count == original.strokes.count,
+              "the exact old proof remains available in the held preview")
+        let saved = try JSONDecoder().decode(InkToolState.self, from: JSONEncoder().encode(adopted))
+        check(adopted == saved && offers(adopted).isEmpty, "archived proof is persisted and never reused as active ink")
+
+        ink.strokes.append(stroke(extra, .cross, group: 1, start: true))
+        check(offers(ink).isEmpty, "all members of a false premise must be carried into the result")
+        var stale = board
+        stale.candidates[c / 10] &= ~NativeBoardSnapshot.bit(UInt8(c % 10))
+        check(InkStartMerge.offers(for: .init(board: stale, ink: original, destination: 1)).isEmpty,
+              "a stale source never yields a partial offer")
+
+        ink = basis([a, b, c, extra])
+        ink.strokes += [stroke(x, .cross, group: 1, start: true), stroke(a, .cross, group: 1, start: false),
+                        stroke(b, .cross, group: 1, start: false), stroke(y, .cross, group: 2, start: true),
+                        stroke(c, .cross, group: 2, start: false), stroke(extra, .cross, group: 2, start: false)]
+        check(offers(ink).first?.result == [x, y] && offers(ink).first?.branches == [1, 2],
+              "several negative branches can cover the whole source and introduce new representatives")
+
+        ink = basis([a, b, c])
+        ink.strokes += [stroke(a, .circle, group: 1, start: true), stroke(b, .circle, group: 1, start: true),
+                        stroke(x, .circle, group: 1, start: false), stroke(y, .circle, group: 1, start: false)]
+        check(offers(ink).map(\.result) == [[x, c], [y, c]],
+              "each ordinary positive representative of a complete sub-OR is a separate choice")
+        ink.strokes += [stroke(extra, .circle, group: 1, start: true)]
+        check(offers(ink).isEmpty, "a larger positive premise cannot be used on a subset")
+
+        func literal(_ atom: Int, positive: Bool = true) -> String {
+            String((atom / 10) << 5 | (positive ? 16 : 0) | atom % 10)
+        }
+        var fields = Array(repeating: "", count: 20)
+        fields[0] = "FORCING_CHAIN_VERITY"
+        fields[1] = String(x / 10)
+        fields[2] = String(x % 10)
+        fields[8] = [a, b].map { [literal($0), literal(x)].joined(separator: ",") }.joined(separator: ";")
+        fields[18] = "0"
+        let verity = try NativeLogicalStep(record: Substring(fields.joined(separator: "|")))
+        let certified = offers(basis([a, b, c]), 0, verity)
+        check(certified.count == 1 && certified[0].result == [x, c] && certified[0].usesNativeProof,
+              "a native verity can provide a representative for the converging members")
+
+        fields[0] = "KRAKEN_FISH_TYPE_1"
+        fields[1] = ""
+        fields[2] = ""
+        fields[3] = String(c)
+        fields[8] = ""
+        let kraken = try NativeLogicalStep(record: Substring(fields.joined(separator: "|")))
+        let deletion = offers(basis([a, b, c]), 0, kraken)
+        check(deletion.count == 1 && deletion[0].result == [a, b] && deletion[0].usesNativeProof,
+              "a complete Kraken proof contributes its final deletion rather than assuming a fin is true")
     }
 
     static func startsAndOutlines() throws {
@@ -110,8 +212,12 @@ enum InkReasoningChecks {
         var ink = InkToolState()
         ink.strokes = [mark(0,4,.circle,start:true), mark(9,4,.circle,start:true), mark(80,3,.cross)]
         let or = InkReasoning.previewProjection(state: ink, group: 0, board: board)
-        check(or.fills.isEmpty && or.peers.contains(184) && !or.peers.contains(94) &&
+        check(or.alternativeStarts == [4, 94] && or.fills.isEmpty && or.peers.contains(184) && !or.peers.contains(94) &&
               !or.peers.contains(804) && or.removed == [803], "OR only fades common peers, raw cross hidden")
+        ink.strokes = [mark(46,5,.circle,start:true), mark(48,4,.circle,start:true), mark(39,6,.circle,start:true)]
+        let mixed = InkReasoning.previewProjection(state: ink, group: 0, board: board)
+        check(mixed.alternativeStarts == [465, 484, 396] && mixed.fills.isEmpty && mixed.peers.isEmpty && mixed.removed.isEmpty,
+              "three differently numbered alternatives retain the group assumption without projecting individual fills or deletions")
         ink.strokes = [mark(80,5,.circle,start:true),mark(0,3,.circle),mark(0,3,.cross),mark(0,4,.circle)]
         let refuted = InkReasoning.previewProjection(state: ink, group: 0, board: board)
         check(refuted.conflicts == [3,4] && refuted.protected == [3,4,805] && refuted.removed.isEmpty &&

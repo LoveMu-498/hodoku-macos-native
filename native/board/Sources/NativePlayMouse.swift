@@ -58,7 +58,6 @@ struct NativePlayMouse {
     var press: BoardPress?
     var deselectOnRelease = false
     var moved = false
-    var secondPress = false
 
     static func marquee(from start: Int?, to end: CGPoint, geometry: BoardGeometry) -> [Int] {
         guard let start = start, geometry.unit > 0 else { return [] }

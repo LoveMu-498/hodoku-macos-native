@@ -113,7 +113,7 @@ private struct BoardLoadFeedback: View {
     }
 }
 
-final class CandidateDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
+final class CandidateDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSMenuDelegate {
     let workspace = NativeDesktopWorkspace()
     private var board: NativeBoardModel { workspace.board }
     private let counter = SolutionCounter()
@@ -194,12 +194,14 @@ final class CandidateDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             let area = screen.visibleFrame
             let size = NSSize(width: min(window.frame.width, area.width), height: min(window.frame.height, area.height))
             window.setFrame(NSRect(x: area.midX - size.width / 2, y: area.midY - size.height / 2, width: size.width, height: size.height), display: false)
+            window.contentView?.layoutSubtreeIfNeeded()
             window.orderFront(nil)
         } else {
             if let saved = layout, board.generalOptions.saveWindowLayout {
                 window.setFrame(saved.visibleFrame(for: window), display: false)
                 window.toolbar?.isVisible = saved.toolbarVisible
             } else { window.center() }
+            window.contentView?.layoutSubtreeIfNeeded()
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             if board.generalOptions.saveWindowLayout && layout?.fullScreen == true { window.toggleFullScreen(nil) }
@@ -382,6 +384,9 @@ final class CandidateDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             ("原版问题与建议", "https://sourceforge.net/p/hodoku/bugs-and-feature-requests/")
         ] {
             item(help, title, #selector(openHelpLink(_:)), target: self).representedObject = address
+        }
+        for boardMenu in [file, edit, copyFormats, puzzle, mode, levels, solve, replay, view, boardTools] {
+            boardMenu.delegate = self
         }
         NSApp.mainMenu = bar
         NSApp.windowsMenu = windows
@@ -605,10 +610,13 @@ final class CandidateDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         alert.messageText = options.localized("键盘快捷键")
         alert.informativeText = [
             "M 填数　T 标色　P 涂鸦　L 自由链　S 选框",
+            "涂鸦时按 W 切换局部擦除和整笔擦除",
             "⌥F12 开始提示　⌘F12 继续提示　F12 完整提示",
             "` 分析或下一档　⇧` 上一档　⌥` 重新匹配",
-            "Tab 当前思路　⇧⌘O 解题路径　⇧⌘A 选择技巧",
-            "回车 应用预览。填数时可填单数或切换筛选候选。",
+            "Tab 按当前线索查找，无线索时打开「选择技巧」",
+            "⇧⌘O 解题路径　⇧⌘A 选择技巧",
+            "技巧列表中的 ⌘1–9 定位到第 1–9 个技巧",
+            "回车 预览框选、自由链和涂鸦结论，再按一次应用。填数时可直填单数或切换筛选候选。",
             "H 预览提示　Q 查看上一步　F11 填入全部单数",
             "按住 V 看行、⇧V 看列、⌥V 看宫。滚动切换编号。"
         ].map(options.localized).joined(separator: "\n")
@@ -776,11 +784,11 @@ final class CandidateDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard let window = window else { return }
         let status = NativeBoardStatus(model: board)
         let rating = [status.grade, status.score.map { "\($0) 分" }].compactMap { $0 }.joined(separator: "　")
-        WorkspacePrintView(board: board.frame, title: board.progress.extra?.name ?? "HoDoKu", rating: rating.isEmpty ? nil : rating).printPage(window)
+        WorkspacePrintView(board: board.interactionFrame, title: board.progress.extra?.name ?? "HoDoKu", rating: rating.isEmpty ? nil : rating).printPage(window)
     }
     @objc private func pageSetup() { NSApp.runPageLayout(nil) }
     private func exportBoardImage() {
-        let frame = board.frame
+        let frame = board.interactionFrame
         destination("png", name: "HoDoKu") { url in
             try self.board.replayLibrary.export(BoardPainter.png(frame), to: url)
         }
@@ -857,8 +865,13 @@ final class CandidateDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        if window?.isKeyWindow == true { board.indicateHeldReturn() }
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         guard !waitingForQuit, !workspace.opening, !workspace.generating, !workspace.commandDialogOpen, window?.attachedSheet == nil else { return false }
+        if board.heldReturnPending, menuItem.menu?.delegate === self { return false }
         let field = window?.firstResponder as? NSTextView
         switch menuItem.action {
         case #selector(toggleOption(_:)):

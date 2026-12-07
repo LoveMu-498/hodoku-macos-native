@@ -71,6 +71,31 @@ pub unsafe extern "C" fn hodoku_analyze_chain_v2(
     out: *mut ResultBuffer,
     batch: *mut ConclusionBuffer,
 ) -> i32 {
+    hodoku_analyze_chain_v3(
+        values, value_count, masks, mask_count, atoms, atom_count, offsets, offset_count,
+        edges, edge_count, closed, proof, context, out, batch, std::ptr::null_mut(),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hodoku_analyze_chain_v3(
+    values: *const u8,
+    value_count: usize,
+    masks: *const u16,
+    mask_count: usize,
+    atoms: *const u16,
+    atom_count: usize,
+    offsets: *const usize,
+    offset_count: usize,
+    edges: *const u8,
+    edge_count: usize,
+    closed: u8,
+    proof: Option<Proof>,
+    context: *mut c_void,
+    out: *mut ResultBuffer,
+    batch: *mut ConclusionBuffer,
+    invalid_edges: *mut u8,
+) -> i32 {
     if value_count != 81
         || mask_count != 81
         || values.is_null()
@@ -120,6 +145,12 @@ pub unsafe extern "C" fn hodoku_analyze_chain_v2(
             Ok(value) => value,
             Err(_) => return 1,
         };
+        if !invalid_edges.is_null() {
+            std::ptr::write_bytes(invalid_edges, 0, edge_count);
+            for &i in &result.invalid_edges {
+                invalid_edges.add(i).write(1);
+            }
+        }
         let mut output = ResultBuffer {
             status: result.status,
             placement_cell: 255,

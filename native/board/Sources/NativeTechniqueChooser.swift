@@ -5,6 +5,7 @@ struct NativeTechniqueChooser: View {
     @ObservedObject var model: NativeBoardModel
     let width: CGFloat
     var restoreBoardFocus: () -> Void = {}
+    var boardFallback: (NSEvent, Bool) -> Bool = { _, _ in false }
     @State private var selected: NativeHintTechnique?
     @StateObject private var focus = TechniqueNavigationFocus()
     @State private var drafts = [NativeHintTechnique: String]()
@@ -47,23 +48,30 @@ struct NativeTechniqueChooser: View {
                     .keyboardShortcut(.cancelAction)
             }
             if model.techniqueTab == .path {
-                NativeSolutionPath(model: model)
+                NativeSolutionPath(model: model, width: width - 28)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 catalogue
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(keyArea)
         .onChange(of: model.techniqueCatalogueID) { _ in
             selected = nil
             drafts = [:]
             showingHelp = false
-            selectInitial()
+            restoreSelection()
+        }
+        .onChange(of: model.techniqueFocusID) { _ in
+            if model.wantsTechniqueFocus { focus.takeListFocus() }
         }
     }
 
     private func tabButton(_ title: LocalizedStringKey, tab: NativeTechniqueTab) -> some View {
         let selected = model.techniqueTab == tab
+        let reason = tab == .reasoning ? model.techniqueReasoningUnavailableMessage : nil
+        let hint = reason.map(model.generalOptions.localized) ?? ""
         return Button {
             switch tab {
             case .techniques: model.openTechniqueChooser()
@@ -71,22 +79,28 @@ struct NativeTechniqueChooser: View {
             case .path: model.openSolutionPath()
             }
         } label: {
-            Text(title).font(.system(size: 12, weight: selected ? .semibold : .regular))
-                .lineLimit(1).minimumScaleFactor(0.72)
-                .frame(maxWidth: .infinity, minHeight: 24)
-                .contentShape(Rectangle())
+            HStack(spacing: 4) {
+                Text(title).font(.system(size: 12, weight: selected ? .semibold : .regular))
+                    .lineLimit(1).minimumScaleFactor(0.72)
+                if reason != nil {
+                    Image(systemName: "minus.circle").font(.system(size: 10)).accessibilityHidden(true)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 24)
+            .contentShape(Rectangle())
         }
         .buttonStyle(WorkbenchControlStyle(selected: selected))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("native-technique-tab-" + tab.rawValue)
+        .accessibilityHint(Text(verbatim: hint))
+        .disabled(reason != nil)
+        .help(Text(verbatim: hint))
     }
 
     private var catalogue: some View {
-        let catalogueID = model.techniqueCatalogueID
         return VStack(alignment: .leading, spacing: 8) {
             if let scope = model.currentReasoning {
-                Text(scope.description).font(.caption).foregroundColor(.secondary)
-                    .accessibilityIdentifier("native-technique-scope")
+                scopeLabel(scope)
             }
             if model.staleReasoning {
                 Text("棋盘或线索已改变。").foregroundColor(.secondary)
@@ -116,17 +130,45 @@ struct NativeTechniqueChooser: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(TechniqueKeyArea(focus: focus, selected: moveTechnique, hasInstance: !choices.isEmpty,
-                                     move: move, adopt: adopt, cancel: close,
-                                     hold: setTemporaryPreview, mark: annotate,
-                                     box: boxInstance, defaultHint: { readDefault(full: true) },
-                                     ownsInput: {
-                                         model.choosingTechnique && model.techniqueTab != .path &&
-                                            model.techniqueCatalogueID == catalogueID && !showingHelp
-                                     }))
         .onChange(of: selected) { _ in preview() }
-        .onChange(of: model.availableTechniqueLookupPending) { pending in if !pending { selectInitial() } }
-        .onAppear { selectInitial() }
+        .onChange(of: model.availableTechniqueLookupPending) { pending in if !pending { restoreSelection() } }
+        .onAppear { restoreSelection() }
+    }
+
+    @ViewBuilder
+    private func scopeLabel(_ scope: NativeHintMatchInput) -> some View {
+        if case let .digits(digits) = scope {
+            let mask = digits.reduce(UInt16(0)) { $0 | NativeBoardSnapshot.bit($1) }
+            clueBadge(.digits, digits: mask)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: scope.description))
+                .accessibilityIdentifier("native-technique-scope")
+                .help(Text(verbatim: scope.description))
+        } else {
+            Text(scope.description).font(.caption).foregroundColor(.secondary)
+                .accessibilityIdentifier("native-technique-scope")
+        }
+    }
+
+    private var keyArea: TechniqueKeyArea {
+        let catalogueID = model.techniqueCatalogueID
+        let tab = model.techniqueTab
+        let isList = tab != .path
+        let validInstance = isList && !model.staleReasoning && !model.availableTechniqueLookupPending ? instance : nil
+        return TechniqueKeyArea(focus: focus, selected: moveTechnique, hasInstance: validInstance != nil,
+                                move: move, adopt: { if isList { adopt() } }, cancel: close,
+                                hold: setTemporaryPreview, mark: annotate,
+                                box: boxInstance, defaultHint: isList ? { readDefault(full: true) } : nil,
+                                ownsInput: {
+                                    model.choosingTechnique && model.techniqueTab == tab &&
+                                        model.techniqueCatalogueID == catalogueID && !showingHelp
+                                },
+                                initialFocus: { model.wantsTechniqueFocus },
+                                selectIndex: isList ? selectTechnique : nil,
+                                tabSearch: isList ? model.handleTechniquePanelTab : nil,
+                                instanceID: validInstance?.id,
+                                color: { annotate(model.techniqueColorGroup, false) },
+                                fallback: isList ? { event in boardFallback(event, selected == nil) } : nil)
     }
 
     private var techniqueList: some View {
@@ -138,22 +180,21 @@ struct NativeTechniqueChooser: View {
                         let relations = model.techniqueRelations(for: kind)
                         let count = String(model.techniqueInstances[kind]?.count ?? 0)
                         let labels = relations.map(\.label)
-                        let badgesInline = relations.isEmpty ||
-                            72 + measure(count, size: 11, digits: true) + CGFloat(relations.count) * 34 <= contentWidth
-                        let withText = badgesInline && showsRelationText(for: kind.name, count: count, relations: relations)
+                        let badgeWidth = relations.reduce(CGFloat(0)) { $0 + clueBadgeWidth($1.digits) + 5 }
+                        let badgesInline = relations.isEmpty || 72 + measure(count, size: 11, digits: true) + badgeWidth <= contentWidth
                         Button {
-                            selected = kind
-                            preview()
+                            focus.takeListFocus()
+                            selectTechnique(kind)
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 5) {
                                     Text(kind.name).font(.system(size: 13)).lineLimit(1)
                                     Spacer(minLength: 2)
-                                    if badgesInline { relationBadges(relations, withText: withText) }
+                                    if badgesInline { relationBadges(relations) }
                                     Text(count).font(.system(size: 11).monospacedDigit()).foregroundColor(.secondary)
                                         .fixedSize()
                                 }
-                                if !badgesInline { relationBadges(relations, withText: false) }
+                                if !badgesInline { relationBadges(relations) }
                             }
                             .padding(.horizontal, 7).padding(.vertical, 3).frame(minHeight: 25)
                         }
@@ -194,7 +235,7 @@ struct NativeTechniqueChooser: View {
                     actions.frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
-            if instance == nil {
+            if selected != nil, instance == nil {
                 let message = model.techniqueLookupError ?? "请输入列表中的序号"
                 Text(model.generalOptions.localized(message))
                     .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -209,7 +250,9 @@ struct NativeTechniqueChooser: View {
             OriginalInstanceNumber(focus: focus, text: number, numbers: choices.map(\.number),
                                    changed: update, move: move, accept: adopt)
                 .frame(width: 56, height: 22)
-            Text(totalCaption).font(.system(size: 11).monospacedDigit()).foregroundColor(.secondary).fixedSize()
+            if !choices.isEmpty {
+                Text(totalCaption).font(.system(size: 11).monospacedDigit()).foregroundColor(.secondary).fixedSize()
+            }
             if arrows {
                 moveButton(-1)
                 moveButton(1)
@@ -244,14 +287,19 @@ struct NativeTechniqueChooser: View {
             Text("快捷键").font(.headline)
             VStack(alignment: .leading, spacing: 4) {
                 shortcut("⌥", "预览实例")
-                shortcut("A–D", "染色")
+                shortcut("T / A–D", "染色")
                 shortcut("S", "框选")
                 shortcut("H / ↩", "查看提示")
             }
             if let instance {
                 Divider()
                 ForEach(model.techniqueRelations(for: instance), id: \.kind) { relation in
-                    relationBadge(relation, withText: true)
+                    HStack(spacing: 6) {
+                        clueBadge(relation.kind, digits: relation.digits, matching: relation.matching)
+                        Text(relation.label).font(.caption).foregroundColor(.secondary)
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(relation.label)
                 }
                 TechniqueProgressScoreView(step: instance.step, board: model.progress.current.board, config: model.solverConfig)
                     .id(instance.sourceID.uuidString + instance.step.technique.key + String(instance.number))
@@ -271,11 +319,11 @@ struct NativeTechniqueChooser: View {
     }
 
     @ViewBuilder
-    private func relationBadges(_ relations: [NativeTechniqueRelation], withText: Bool) -> some View {
+    private func relationBadges(_ relations: [NativeTechniqueRelation]) -> some View {
         if !relations.isEmpty {
             HStack(spacing: 5) {
                 ForEach(relations, id: \.kind) { relation in
-                    relationBadge(relation, withText: withText)
+                    clueBadge(relation.kind, digits: relation.digits, matching: relation.matching)
                 }
             }
             .fixedSize()
@@ -283,29 +331,30 @@ struct NativeTechniqueChooser: View {
         }
     }
 
-    private func relationBadge(_ relation: NativeTechniqueRelation, withText: Bool) -> some View {
-        let icon: String
-        switch relation.kind {
-        case .boxes: icon = "viewfinder"
-        case .chain: icon = "link"
-        case .digits: icon = "number"
+    private func clueBadge(_ kind: NativeHintMatchInput.Kind, digits: UInt16, matching: Bool? = nil) -> some View {
+        let border = RoundedRectangle(cornerRadius: 4)
+        let ink: Color = matching == true ? .accentColor : .secondary
+        return Group {
+            if kind == .digits {
+                Text(clueDigits(digits)).font(.system(size: 11, weight: .medium).monospacedDigit())
+            } else {
+                Image(systemName: kind == .boxes ? "viewfinder" : "link")
+            }
         }
-        return HStack(spacing: 3) {
-            Image(systemName: icon).font(.system(size: 11, weight: .medium)).frame(width: 12)
-            Image(systemName: relation.matching ? "checkmark" : "circle.lefthalf.fill")
-                .font(.system(size: 8, weight: .semibold)).frame(width: 9)
-            if withText { Text(relation.label).font(.system(size: 11)).fixedSize() }
-        }
-        .foregroundColor(relation.matching ? .accentColor : .secondary)
-        .padding(.horizontal, 4).frame(height: 17)
-        .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.055)))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(relation.label)
+        .font(.system(size: 11, weight: .medium))
+        .foregroundColor(matching == nil ? .primary : ink)
+        .frame(width: clueBadgeWidth(digits), height: 18)
+        .background(border.fill(matching == true ? ink.opacity(0.13) : .clear))
+        .overlay(border.strokeBorder(ink.opacity(matching == nil ? 0.55 : 0.9),
+                                     style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: matching == false ? [2, 2] : [])))
     }
 
-    private func showsRelationText(for title: String, count: String, relations: [NativeTechniqueRelation]) -> Bool {
-        let badges = relations.reduce(CGFloat(0)) { $0 + 35 + measure($1.label, size: 11) }
-        return measure(title, size: 13) + measure(count, size: 11, digits: true) + badges + 28 <= contentWidth
+    private func clueBadgeWidth(_ digits: UInt16) -> CGFloat {
+        digits.nonzeroBitCount <= 1 ? 19 : measure(clueDigits(digits), size: 11, weight: .medium, digits: true) + 8
+    }
+
+    private func clueDigits(_ digits: UInt16) -> String {
+        (1...9).filter { digits & NativeBoardSnapshot.bit(UInt8($0)) != 0 }.map(String.init).joined(separator: " ")
     }
 
     private func measure(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular, digits: Bool = false) -> CGFloat {
@@ -324,27 +373,34 @@ struct NativeTechniqueChooser: View {
             .accessibilityIdentifier(direction < 0 ? "native-technique-previous" : "native-technique-next")
     }
 
-    private func selectInitial() {
+    private func restoreSelection() {
         guard model.choosingTechnique, model.techniqueTab != .path, !model.availableTechniqueLookupPending else { return }
-        if selected.map(techniques.contains) != true {
-            if let restored = model.techniqueSelection,
-               model.techniqueChoices(restored.step.technique).contains(where: {
-                   $0.sourceID == restored.sourceID && $0.number == restored.number
-               }) {
-                selected = restored.step.technique
-                drafts[restored.step.technique] = String(restored.number)
-            } else {
-                selected = techniques.first
-            }
+        if selected == nil, let restored = model.techniqueSelection,
+           model.techniqueChoices(restored.step.technique).contains(where: { $0.id == restored.id }) {
+            selected = restored.step.technique
+            drafts[restored.step.technique] = String(restored.number)
         }
         preview()
     }
 
     private func moveTechnique(_ delta: Int) {
         guard !techniques.isEmpty else { return }
-        let current = selected.flatMap { techniques.firstIndex(of: $0) } ?? 0
-        let target = min(techniques.count - 1, max(0, current + delta))
-        selected = techniques[target]
+        let target: Int
+        if let current = selected.flatMap({ techniques.firstIndex(of: $0) }) {
+            target = min(techniques.count - 1, max(0, current + delta))
+        } else {
+            target = delta > 0 ? 0 : techniques.count - 1
+        }
+        selectTechnique(techniques[target])
+    }
+
+    private func selectTechnique(_ index: Int) {
+        guard !model.staleReasoning, !model.availableTechniqueLookupPending, techniques.indices.contains(index) else { return }
+        selectTechnique(techniques[index])
+    }
+
+    private func selectTechnique(_ technique: NativeHintTechnique) {
+        selected = technique
         preview()
     }
 
@@ -472,6 +528,17 @@ private struct OriginalInstanceNumber: NSViewRepresentable {
 final class TechniqueNavigationFocus: ObservableObject {
     weak var number: NSComboBox?
     weak var listResponder: NSResponder?
+    weak var listArea: NSView?
+
+    func takeListFocus() {
+        guard let area = listArea, let host = area.window, host.attachedSheet == nil, !area.isHiddenOrHasHiddenAncestor else { return }
+        host.makeFirstResponder(area)
+    }
+
+    static func hasButtonReturn(_ event: NSEvent, responder: NSResponder?) -> Bool {
+        guard [36, 76].contains(event.keyCode) else { return false }
+        return responder is NSButton || (responder as? NSView)?.accessibilityRole() == .button
+    }
 
     func route(_ event: NSEvent, in host: NSWindow, hasInstance: Bool,
                selected: (Int) -> Void, move: (Int) -> Void, adopt: () -> Void, cancel: () -> Void) -> Bool {
@@ -479,9 +546,7 @@ final class TechniqueNavigationFocus: ObservableObject {
               origin.attachedSheet == nil, event.modifierFlags.intersection([.command,.control,.shift]).isEmpty
         else { return false }
         let responder = host.firstResponder
-        if responder is NSButton || (responder as? NSView)?.accessibilityRole() == .button {
-            if [36,76].contains(event.keyCode) { return false }
-        }
+        if Self.hasButtonReturn(event, responder: responder) { return false }
         let editing = number.map { box in
             responder === box || (box.currentEditor().map { $0 === responder } ?? false)
         } ?? false
@@ -515,11 +580,24 @@ struct TechniqueKeyArea: NSViewRepresentable {
     var box: (() -> Void)? = nil
     var defaultHint: (() -> Void)? = nil
     var ownsInput: () -> Bool = { true }
+    var initialFocus: () -> Bool = { true }
+    var selectIndex: ((Int) -> Void)? = nil
+    var tabSearch: (() -> Bool)? = nil
+    var instanceID: NativeTechniqueInstance.ID? = nil
+    var color: (() -> Void)? = nil
+    var fallback: ((NSEvent) -> Bool)? = nil
 
     final class Area: NSView {
         var input: TechniqueKeyArea?
         private var monitor: Any?, resign: NSObjectProtocol?
-        private var boxHeld = false, boxChord = false, middleHeld = false, optionHeld = false
+        private struct AnnotationPress {
+            let key: UInt16
+            let instanceID: NativeTechniqueInstance.ID?
+            var usedGroup = false
+            var box: Bool { key == 1 }
+        }
+        private var annotationPress: AnnotationPress?
+        private var middleHeld = false, optionHeld = false
         private var owned = Set<UInt16>()
         private var tracking: NSTrackingArea?
         override func updateTrackingAreas() {
@@ -548,6 +626,7 @@ struct TechniqueKeyArea: NSViewRepresentable {
             DispatchQueue.main.async { [weak self, weak host] in
                 guard let self = self, let host = host, self.window === host, !self.isHiddenOrHasHiddenAncestor,
                       self.input?.ownsInput() == true,
+                      self.input?.initialFocus() == true, host.attachedSheet == nil,
                       (host.firstResponder as? NSText)?.isEditable != true else { return }
                 host.makeFirstResponder(self)
             }
@@ -563,18 +642,26 @@ struct TechniqueKeyArea: NSViewRepresentable {
         }
         func handle(_ e: NSEvent, cursorInside: Bool) -> NSEvent? {
             guard let host = window, e.window === host, !isHiddenOrHasHiddenAncestor, let x = input else { return e }
+            let number = x.focus.number
+            let responder = host.firstResponder
+            let editing = number.map { responder === $0 || $0.currentEditor() === responder } ?? false
+            var inside = editing || responder === self
+            if !inside, let view = responder as? NSView, view !== host.contentView,
+               !(view is NSTextView), !(view is BoardCanvas) {
+                let rect = convert(view.bounds, from: view)
+                inside = !rect.isEmpty && bounds.contains(NSPoint(x: rect.midX, y: rect.midY))
+            }
             if e.type == .keyUp, owned.remove(e.keyCode) != nil {
-                if e.keyCode == 1 {
-                    if boxHeld && !boxChord { x.box?() }
-                    boxHeld = false
-                    boxChord = false
+                if let press = annotationPress, e.keyCode == press.key {
+                    annotationPress = nil
+                    if !press.usedGroup, x.hasInstance, press.instanceID == x.instanceID,
+                       inside, !editing, host.attachedSheet == nil, x.ownsInput() {
+                        if press.box { x.box?() } else { x.color?() }
+                    }
                 }
                 return nil
             }
             guard x.ownsInput() else { return e }
-            let number = x.focus.number
-            let responder = host.firstResponder
-            let editing = responder === number || (number?.currentEditor().map { $0 === responder } ?? false)
             if e.type == .otherMouseUp && middleHeld {
                 middleHeld = false; x.hold(optionHeld)
                 return nil
@@ -589,13 +676,27 @@ struct TechniqueKeyArea: NSViewRepresentable {
             }
             guard e.type == .keyDown, host.attachedSheet == nil else { return e }
             if owned.contains(e.keyCode) { return nil }
-            var inside = editing || responder === self
-            if !inside, let view = responder as? NSView, view !== host.contentView, !(view is NSTextView) {
-                let rect = convert(view.bounds, from: view)
-                inside = !rect.isEmpty && bounds.contains(NSPoint(x: rect.midX, y: rect.midY))
-            }
             let modifiers = e.modifierFlags.intersection([.command, .control, .shift, .option])
-            guard inside || (cursorInside && (modifiers == .option || middleHeld)) else { return e }
+            guard inside else { return e }
+            if !editing, (responder as? NSText)?.isEditable != true {
+                if e.keyCode == 50, modifiers.isEmpty, x.hasInstance, x.instanceID != nil {
+                    if !e.isARepeat { x.adopt() }
+                    return nil
+                }
+                if modifiers == .command, let selectIndex = x.selectIndex,
+                   let digits = e.characters(byApplyingModifiers: []) ?? e.charactersIgnoringModifiers,
+                   let digit = Int(digits), (1...9).contains(digit) {
+                    if !e.isARepeat { selectIndex(digit - 1) }
+                    owned.insert(e.keyCode)
+                    return nil
+                }
+                if modifiers.isEmpty, e.keyCode == 48, !e.isARepeat, x.tabSearch?() == true {
+                    owned.insert(e.keyCode)
+                    return nil
+                }
+                if annotationPress == nil, !TechniqueNavigationFocus.hasButtonReturn(e, responder: responder),
+                   x.fallback?(e) == true { return nil }
+            }
             if !editing, (responder as? NSText)?.isEditable != true, modifiers.isEmpty || modifiers == .option {
                 switch e.keyCode {
                 case 111 where modifiers.isEmpty && x.defaultHint != nil:
@@ -604,13 +705,20 @@ struct TechniqueKeyArea: NSViewRepresentable {
                 case 4:
                     if !e.isARepeat { x.adopt() }
                     return nil
-                case 1 where x.hasInstance:
-                    boxHeld = true
+                case 1 where x.hasInstance, 17 where x.hasInstance:
+                    if !e.isARepeat, annotationPress == nil {
+                        annotationPress = AnnotationPress(key: e.keyCode, instanceID: x.instanceID)
+                    }
                     owned.insert(e.keyCode)
                     return nil
                 default:
-                    if x.hasInstance, let group = [UInt16(0), 11, 8, 2].firstIndex(of: e.keyCode) {
-                        if !e.isARepeat { x.mark(group, boxHeld); boxChord = boxHeld }
+                    if let group = [UInt16(0), 11, 8, 2].firstIndex(of: e.keyCode), x.hasInstance || annotationPress != nil {
+                        if !e.isARepeat {
+                            if x.hasInstance, annotationPress.map({ $0.instanceID == x.instanceID }) ?? true {
+                                x.mark(group, annotationPress?.box == true)
+                            }
+                            annotationPress?.usedGroup = true
+                        }
                         owned.insert(e.keyCode)
                         return nil
                     }
@@ -620,7 +728,10 @@ struct TechniqueKeyArea: NSViewRepresentable {
                                  move: x.move, adopt: x.adopt, cancel: x.cancel) ? nil : e
         }
         private func release() {
-            owned.removeAll(); boxHeld = false; boxChord = false; optionHeld = false; middleHeld = false
+            owned.removeAll()
+            annotationPress = nil
+            optionHeld = false
+            middleHeld = false
             input?.hold(false)
         }
         private func stop() {
@@ -630,15 +741,20 @@ struct TechniqueKeyArea: NSViewRepresentable {
         deinit { stop() }
     }
     func makeNSView(context: Context) -> Area { Area() }
-    func updateNSView(_ view: Area, context: Context) { view.input = self }
+    func updateNSView(_ view: Area, context: Context) {
+        view.input = self
+        focus.listArea = view
+    }
 }
 
 /// Only the original-number row handles wheel navigation.
 struct InstanceWheelArea: NSViewRepresentable {
     var move: (Int) -> Void
     var enabled: Bool
+    var unmodifiedOnly = false
     final class Area: NSView {
         var move: ((Int) -> Void)?
+        var unmodifiedOnly = false
         private var monitor: Any?
         private var fraction: CGFloat = 0
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -648,6 +764,10 @@ struct InstanceWheelArea: NSViewRepresentable {
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
                 guard let self = self, e.window === self.window else { return e }
+                if self.unmodifiedOnly {
+                    guard self.window?.isKeyWindow == true, self.window?.attachedSheet == nil, NSApp.modalWindow == nil,
+                          e.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty else { return e }
+                }
                 return self.route(e.scrollingDeltaY, precise: e.hasPreciseScrollingDeltas,
                                   at: self.convert(e.locationInWindow, from: nil)) ? nil : e
             }
@@ -678,7 +798,10 @@ struct InstanceWheelArea: NSViewRepresentable {
         view.setAccessibilityIdentifier("native-technique-wheel-area")
         return view
     }
-    func updateNSView(_ view: Area, context: Context) { view.move = enabled ? move : nil }
+    func updateNSView(_ view: Area, context: Context) {
+        view.move = enabled ? move : nil
+        view.unmodifiedOnly = unmodifiedOnly
+    }
 }
 
 private struct TechniqueProgressScoreView: View {

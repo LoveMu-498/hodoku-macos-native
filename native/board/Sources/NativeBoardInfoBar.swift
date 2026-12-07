@@ -5,6 +5,7 @@ import SwiftUI
 struct NativeBoardInfoBar: View {
     @ObservedObject var model: NativeBoardModel
     let status: NativeBoardStatus
+    var restoreBoardFocus: () -> Void = {}
     @State private var paletteOpen = false
     @Environment(\.colorScheme) private var colorScheme
 
@@ -16,57 +17,249 @@ struct NativeBoardInfoBar: View {
     var body: some View {
         GeometryReader { bounds in
             let wide = bounds.size.width >= 720
+            let compactFilters = bounds.size.width < 600
+            let tool = model.interactionTool
+            let borrowed = model.inHeldHypothesis
             HStack(spacing: wide ? 10 : 6) {
-                if model.tool == .play || model.frozen != nil {
-                    Text("数字筛选").foregroundColor(.secondary)
+                if tool == .play || model.frozen != nil {
+                    filterFocusButton(.digits, title: "数字筛选", id: "native-filter-priority-digits", compact: compactFilters)
                     CandidateDigitFilters(model: model, status: status)
                         .frame(width: 227, height: 28)
                     Divider().frame(height: 14)
-                    countButton(2)
-                    countButton(3)
-                    if status.filtered {
-                        Text(status.filterSummary).font(.caption).foregroundColor(.secondary)
-                            .lineLimit(1).accessibilityIdentifier("native-digit-filter")
-                    }
+                    filterFocusButton(.counts, title: "多值格", id: "native-filter-priority-counts", compact: compactFilters)
+                    countButton(2, compact: compactFilters)
+                    countButton(3, compact: compactFilters)
                 } else {
-                    Text(model.tool.title).fontWeight(.semibold)
-                    if wide || model.tool == .color {
-                        BoardStatusPalette(model: model).frame(width: BoardStatusPalette.barWidth, height: 26)
-                    } else {
-                        Button(action: { paletteOpen.toggle() }) {
-                            HStack(spacing: 4) {
-                                Circle().fill(Color(model.visual.annotationColor(model.color, light: model.lightPrimary)))
-                                    .frame(width: 10, height: 10)
-                                Text(AnnotationPalette.names[model.color])
-                                Image(systemName: "chevron.down").font(.caption2)
-                            }.frame(minHeight: 24)
-                        }.buttonStyle(.borderless).accessibilityLabel("标注色组")
-                            .accessibilityValue(AnnotationPalette.names[model.color])
-                            .accessibilityIdentifier("native-palette-open")
-                            .popover(isPresented: $paletteOpen) {
-                                BoardStatusPalette(model: model).frame(width: BoardStatusPalette.barWidth, height: 26).padding(8)
-                            }
+                    Text(tool.title).fontWeight(.semibold)
+                    if !borrowed || tool != .ink {
+                        palette(wide: wide || tool == .color)
                     }
-                    if model.tool != .color {
+                    if tool != .color && (!borrowed || tool != .ink) {
                         Divider().frame(height: 16)
-                        annotationControls
+                        annotationControls(tool: tool)
                     }
                 }
                 Spacer(minLength: 0)
+                let offers = borrowed ? [] : model.inkStartMergeOffers
+                let showsAction = [.boxes, .ink, .chain].contains(tool) && model.frozen == nil
+                if let action = model.reasoningAction { reasoningControl(action) }
+                if showsAction {
+                    if !borrowed, let draft = model.boxTransfer {
+                        Menu {
+                            ForEach(draft.choices.indices, id: \.self) { index in
+                                Button(draft.choices[index].label) { model.selectBoxTransfer(index) }
+                            }
+                            if let group = model.emptyBoxTransferTarget {
+                                Button("使用" + AnnotationPalette.names[group] + "空组") { model.chooseColor(group) }
+                            }
+                            if model.boxTransferConflict {
+                                Button("替换当前色组起点") { model.allowBoxTransferReplacement() }
+                            }
+                        } label: {
+                            Text(draft.selected.label + " → " + AnnotationPalette.names[draft.target])
+                        }.fixedSize()
+                    }
+                    annotationActionControl(offers)
+                }
+                if !borrowed && tool == .ink {
+                    inkLinkControls
+                }
+                if showsAction && wide { Spacer(minLength: 0) }
+                if !borrowed, let count = model.inkPreviewStartCount {
+                    Label(String(format: model.generalOptions.localized("预览中，%d 个起点至少一个为真"), count), systemImage: "eye")
+                        .font(.caption.weight(.semibold)).foregroundColor(.accentColor)
+                        .layoutPriority(1)
+                        .accessibilityIdentifier("native-ink-alternatives-preview")
+                }
+                if !borrowed && model.candidateFilterPreviewLabeled {
+                    Text("筛选预览")
+                        .font(.caption.weight(.semibold)).foregroundColor(.accentColor)
+                        .accessibilityIdentifier("native-filter-preview")
+                }
             }.font(.system(size: 12)).controlSize(.small).frame(height: 30)
-                .disabled(!model.canEdit || model.frozen != nil)
+                .disabled(!model.canEdit || model.frozen != nil || model.heldReturnPending)
             .lineLimit(1).padding(.horizontal, wide ? 14 : 10)
             .frame(width: bounds.size.width, height: bounds.size.height, alignment: .leading)
         }.frame(height: 38).background(Color(NSColor.controlBackgroundColor))
             .overlay(Divider(), alignment: .bottom)
+            .overlay(Group {
+                if model.heldReturnAttention {
+                    Label("请在底栏选择", systemImage: "arrow.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Color(NSColor.controlBackgroundColor))
+                        .padding(.trailing, 10)
+                        .accessibilityIdentifier("native-hypothesis-return-attention")
+                        .allowsHitTesting(false)
+                }
+            }, alignment: .trailing)
+            .onChange(of: model.heldReturnPending) { if $0 { paletteOpen = false } }
     }
 
-    private func countButton(_ count: Int) -> some View {
-        CandidateCountFilter(model: model, count: count, selected: status.filterCounts.contains(count))
+    @ViewBuilder private func palette(wide: Bool) -> some View {
+        if wide {
+            BoardStatusPalette(model: model).frame(width: BoardStatusPalette.barWidth, height: 26)
+        } else {
+            Button(action: { paletteOpen.toggle() }) {
+                HStack(spacing: 4) {
+                    Circle().fill(Color(model.visual.annotationColor(model.interactionColor, light: model.lightPrimary)))
+                        .frame(width: 10, height: 10)
+                    Text(AnnotationPalette.names[model.interactionColor])
+                    Image(systemName: "chevron.down").font(.caption2)
+                }.frame(minHeight: 24)
+            }.buttonStyle(.borderless).accessibilityLabel("标注色组")
+                .accessibilityValue(AnnotationPalette.names[model.interactionColor])
+                .accessibilityIdentifier("native-palette-open")
+                .popover(isPresented: $paletteOpen) {
+                    BoardStatusPalette(model: model).frame(width: BoardStatusPalette.barWidth, height: 26).padding(8)
+                }
+        }
     }
 
-    @ViewBuilder private var annotationControls: some View {
-        switch model.tool {
+    @ViewBuilder private var inkLinkControls: some View {
+        let saved = model.reusableInkLinks
+        if !saved.isEmpty {
+            Menu("关系记录") {
+                ForEach(saved) { record in
+                    Button(record.basis.endpoints) { model.inspectInkLink(record) }
+                }
+            }
+            .fixedSize().accessibilityIdentifier("native-ink-link-record-menu")
+        }
+    }
+
+    private func countButton(_ count: Int, compact: Bool) -> some View {
+        CandidateCountFilter(model: model, count: count, selected: status.filterCounts.contains(count), compact: compact)
+    }
+
+    private func returnKeycap(shift: Bool) -> some View {
+        HStack(spacing: 2) {
+            if shift { Image(systemName: "shift") }
+            Image(systemName: "return")
+        }
+        .font(.system(size: 9, weight: .semibold))
+        .padding(.horizontal, 3).frame(height: 15)
+        .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(lineWidth: 0.7))
+        .accessibilityHidden(true)
+    }
+
+    private func reasoningControl(_ action: NativeBoardModel.ReasoningAction) -> some View {
+        let title = model.generalOptions.localized(action.title)
+        let help: String
+        switch action {
+        case .preview: help = model.generalOptions.localized("查看当前推导的结论或与线索匹配的技巧。")
+        case .previewOnly: help = model.generalOptions.localized("链边尚未在当前盘面证实，仅可预览或转录。")
+        default: help = title
+        }
+        return Button {
+            model.performReasoningAction(action)
+            restoreBoardFocus()
+        } label: {
+            HStack(spacing: 5) {
+                returnKeycap(shift: false)
+                Text(title)
+            }.padding(.horizontal, 7).frame(height: 24)
+        }
+        .buttonStyle(WorkbenchControlStyle(scalesOnPress: true))
+        .disabled(!action.enabled)
+        .fixedSize()
+        .help(Text(help + "（↩）"))
+        .accessibilityLabel(Text(title))
+        .accessibilityIdentifier("native-reasoning-preview")
+    }
+
+    private func annotationActionControl(_ offers: [InkStartMerge.Offer]) -> some View {
+        let conversion = model.canConvertAnnotations
+        let choices = offers.count > 1 || (!offers.isEmpty && conversion)
+        let single = choices ? nil : offers.first
+        let title = offers.isEmpty || (choices && conversion) ? model.generalOptions.localized("转换")
+            : single != nil ? model.generalOptions.localized("采纳起点")
+            : String(format: model.generalOptions.localized("查看 %d 项起点合并"), offers.count)
+        let enabled = conversion || !offers.isEmpty
+        let detail = single.map(model.inkStartMergeExplanation)
+        let help = ([title + "（⇧↩）"] + [detail].compactMap { $0 }).joined(separator: "\n")
+        return Button {
+            if model.performAnnotationAction(), !model.showingAnnotationChoices { restoreBoardFocus() }
+        } label: {
+            HStack(spacing: 5) {
+                returnKeycap(shift: true)
+                Text(title)
+                if choices { Image(systemName: "chevron.down").font(.caption2) }
+            }
+            .padding(.horizontal, 7).frame(height: 24)
+        }
+        .buttonStyle(WorkbenchControlStyle(selected: enabled))
+        .disabled(!enabled)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(Text(single.map { String($0.result.count) } ?? ""))
+        .accessibilityIdentifier(offers.isEmpty ? "native-annotation-convert"
+            : choices ? "native-ink-start-merge-choices" : "native-ink-start-merge-adopt")
+        .accessibilityHint(Text(help))
+        .help(Text(help))
+        .fixedSize()
+        .overlay(Group {
+            if let single {
+                let count = String(single.result.count)
+                Text(verbatim: count)
+                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                    .foregroundColor(colorScheme == .dark ? Color(red: 0.86, green: 0.93, blue: 1)
+                                                         : Color(red: 0.10, green: 0.32, blue: 0.60))
+                    .frame(width: max(14, CGFloat(count.count) * 6 + 6), height: 12)
+                    .background(Capsule().fill(colorScheme == .dark ? Color(red: 0.17, green: 0.29, blue: 0.43)
+                                                                    : Color(red: 0.82, green: 0.90, blue: 0.99)))
+                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.38), lineWidth: 0.5))
+                    .offset(x: 6, y: -6).allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }, alignment: .topTrailing)
+        .padding(.trailing, single == nil ? 0 : 6)
+        .popover(isPresented: $model.showingAnnotationChoices) {
+            VStack(alignment: .leading, spacing: 6) {
+                if conversion {
+                    Button(model.generalOptions.localized("转换")) {
+                        model.showingAnnotationChoices = false
+                        model.convertAnnotations()
+                        restoreBoardFocus()
+                    }
+                }
+                ForEach(offers) { offer in
+                    Button("\(AnnotationPalette.names[offer.source])组  \(InkStartMerge.label(offer.result))") {
+                        model.showingAnnotationChoices = false
+                        if model.adoptInkStartMerge(offer) { restoreBoardFocus() }
+                    }
+                    .help(model.inkStartMergeExplanation(offer))
+                }
+            }.padding(8)
+        }
+    }
+
+    private func filterFocusButton(_ family: CandidateFilterFamily, title: LocalizedStringKey, id: String, compact: Bool) -> some View {
+        let filters = model.candidateFilters
+        let active = filters.primary == family
+        let enabled = family == .digits ? filters.digits != 0 : !filters.counts.isEmpty
+        let action = CandidateFilterAction.prioritize(family)
+        return Button { model.applyFilter(action) } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "checkmark").font(.system(size: 9, weight: .semibold))
+                    .opacity(active ? 1 : 0).accessibilityHidden(true)
+                if compact {
+                    Image(systemName: family == .digits ? "number" : "square.grid.3x3")
+                } else {
+                    Text(title).fontWeight(active ? .semibold : .regular)
+                }
+            }.padding(.horizontal, 4).frame(height: 23)
+        }
+        .buttonStyle(WorkbenchControlStyle(selected: active))
+        .disabled(!enabled)
+        .accessibilityLabel(Text(title))
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityIdentifier(id)
+        .onHover { model.hoverFilter(action, entered: enabled && $0) }
+    }
+
+    @ViewBuilder private func annotationControls(tool: BoardTool) -> some View {
+        let page = model.inHeldHypothesis ? model.interactionFrame.page : model.progress.current
+        let group = model.inHeldHypothesis ? model.interactionColor : model.color
+        switch tool {
         case .ink:
             if model.erasingInk {
                 Text("橡皮 \(model.eraserPercent)%").font(.caption)
@@ -77,18 +270,22 @@ struct NativeBoardInfoBar: View {
                 stateLabel("起点") { Image(systemName: model.enteringStart ? "scope" : "circle.circle") }
             }
                 .buttonStyle(WorkbenchControlStyle(selected: model.enteringStart))
-                .accessibilityLabel("起点").help("标记起点（G）")
+                .accessibilityLabel("起点")
+                .accessibilityIdentifier("native-ink-start")
+                .help(model.generalOptions.localized(
+                    "标记起点（G）\n绿色外框标出起点。同一色组的起点共同构成一个假设。\n圈出的起点至少有一个为真。\n叉出的起点全部为假。"
+                ))
                 .accessibilityAddTraits(model.enteringStart ? .isSelected : [])
             Button(action: model.toggleEraser) {
-                stateLabel(model.eraserModeTitle) { EraserStrokeGlyph(whole: model.wholeStroke).frame(width: 23, height: 17) }
+                stateLabel(model.eraserModeTitle) { EraserStrokeGlyph(whole: model.wholeStroke).frame(width: 29, height: 17) }
             }
                 .buttonStyle(WorkbenchControlStyle(selected: model.wholeStroke))
                 .accessibilityLabel("擦除方式").accessibilityValue(model.eraserModeTitle)
                 .accessibilityIdentifier("native-eraser-mode")
-                .help(model.wholeStroke ? "整笔擦除。点击切换为局部擦除" : "局部擦除。点击切换为整笔擦除")
+                .help("切换局部和整笔擦除（W）")
                 .accessibilityAddTraits(model.wholeStroke ? .isSelected : [])
         case .chain:
-            let chains = model.progress.current.chains
+            let chains = page.chains
             let strong = chains.nextStrong
             Button(action: { model.chainAction("next") }) {
                 stateLabel(strong ? "下一条强链" : "下一条弱链") {
@@ -101,17 +298,29 @@ struct NativeBoardInfoBar: View {
             .help(model.nextChainTitle + "。点击切换")
             Divider().frame(height: 16)
             chainJunctions(chains.junctionCounts(), group: nil)
-            chainJunctions(chains.junctionCounts(group: model.color), group: model.color)
-            if !model.chainSession.choices.isEmpty {
+            chainJunctions(chains.junctionCounts(group: group), group: group)
+            if let condition = model.currentChainCondition {
+                Text(verbatim: condition).font(.callout).lineLimit(1)
+                    .help(Text(verbatim: condition)).accessibilityIdentifier("native-chain-condition")
+            }
+            let choices = model.interactionChainSession.choices
+            if !choices.isEmpty {
                 Menu("选择链组") {
-                    ForEach(model.chainSession.choices, id: \.atoms) { node in
+                    ForEach(choices, id: \.atoms) { node in
                         Button(node.label) { model.chooseChainNode(node) }
                     }
                 }.fixedSize().accessibilityIdentifier("native-chain-choices")
             }
+            let sources = model.inHeldHypothesis ? [] : model.chainInkSources
+            if !sources.isEmpty {
+                Menu("关系依据") {
+                    ForEach(sources) { record in
+                        Button(record.basis.endpoints) { model.inspectInkLink(record) }
+                    }
+                }.fixedSize().accessibilityIdentifier("native-chain-ink-sources")
+            }
         case .boxes:
-            let page = model.progress.current
-            let groups = [model.color] + page.boxes.groups.indices.filter { $0 != model.color && !page.boxes.groups[$0].isEmpty }
+            let groups = [group] + page.boxes.groups.indices.filter { $0 != group && !page.boxes.groups[$0].isEmpty }
             ForEach(groups, id: \.self) { group in
                 boxStatistics(page.boxes.statistics(group: group, board: page.board), group: group)
             }
@@ -218,32 +427,52 @@ private struct ALSGroupGlyph: Shape {
     }
 }
 
-/// The intact parts of the stroke show what a local pass leaves behind.
 struct EraserStrokeGlyph: View {
     var whole: Bool
 
     var body: some View {
         GeometryReader { proxy in
-            let point: (CGFloat, CGFloat) -> CGPoint = { x, y in
-                CGPoint(x: proxy.size.width * x, y: proxy.size.height * y)
-            }
+            let size = proxy.size
+            let center = CGPoint(x: size.width / 2, y: size.height / 2)
+            let radius = max(0, size.height - 3) / 2
+            let brush = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+            let style = StrokeStyle(lineWidth: 1.5, lineCap: .round)
             let ink = Path { path in
-                path.move(to: point(0.08, 0.80))
-                path.addCurve(to: point(0.49, 0.67), control1: point(0.22, 0.08), control2: point(0.41, 0.05))
-                path.move(to: point(0.83, 0.31))
-                path.addQuadCurve(to: point(0.95, 0.17), control: point(0.89, 0.17))
-            }
-            let eraser = Path { path in
-                path.move(to: point(0.54, 0.77))
-                path.addLines([point(0.75, 0.38), point(0.92, 0.62), point(0.76, 0.91), point(0.65, 0.91)])
-                path.closeSubpath()
-                path.move(to: point(0.64, 0.59))
-                path.addLine(to: point(0.81, 0.82))
+                path.move(to: CGPoint(x: 1.2, y: center.y + 4))
+                path.addCurve(to: CGPoint(x: brush.minX, y: center.y),
+                              control1: CGPoint(x: brush.minX * 0.52, y: center.y + 5),
+                              control2: CGPoint(x: brush.minX - 1.5, y: center.y + 1.3))
+                path.addCurve(to: CGPoint(x: brush.maxX, y: center.y),
+                              control1: CGPoint(x: center.x - radius * 0.45, y: center.y - 2.6),
+                              control2: CGPoint(x: center.x + radius * 0.45, y: center.y + 2.6))
+                path.addCurve(to: CGPoint(x: size.width - 1.2, y: center.y - 4.4),
+                              control1: CGPoint(x: brush.maxX + 1.5, y: center.y - 1.3),
+                              control2: CGPoint(x: size.width - 3.5, y: center.y - 0.8))
             }
             ZStack {
-                ink.stroke(style: StrokeStyle(lineWidth: 1.55, lineCap: .round)).opacity(whole ? 0.30 : 1)
-                eraser.stroke(style: StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round))
-            }
+                ink.stroke(style: style).mask(
+                    ZStack {
+                        Rectangle().opacity(0.46)
+                        if !whole {
+                            Path { path in
+                                path.addRect(CGRect(origin: .zero, size: size))
+                                path.addEllipse(in: brush)
+                            }.fill(style: FillStyle(eoFill: true))
+                        }
+                    }
+                )
+                Path { ring in
+                    // Center a gap on each crossing so the brush never obscures the ink.
+                    for i in 0..<6 {
+                        let angle = Double(i) * 60
+                        let start = Angle.degrees(angle + 21)
+                        ring.move(to: CGPoint(x: center.x + radius * cos(start.radians),
+                                              y: center.y + radius * sin(start.radians)))
+                        ring.addArc(center: center, radius: radius, startAngle: start,
+                                    endAngle: .degrees(angle + 39), clockwise: false)
+                    }
+                }.stroke(style: style)
+            }.frame(width: size.width, height: size.height)
         }.accessibilityHidden(true)
     }
 }
@@ -322,6 +551,7 @@ struct CandidateDigitFilters: NSViewRepresentable {
                     let count = status.placed[digit]
                     let description = count == 9 ? "已填满 9 格" : "已填 \(count)/9"
                     let available = !status.showingBoardCandidates || status.availableDigits & bit != 0
+                    let preview = CandidateFilterAction.digit(UInt8(digit), additive: false)
                     Button(action: {
                         let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
                         model.toggleHintDigit(UInt8(digit), additive: CandidateDigitFilters.isAdditive(flags))
@@ -336,6 +566,7 @@ struct CandidateDigitFilters: NSViewRepresentable {
                         .accessibilityLabel("筛选数字 \(digit)").accessibilityValue(description)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .accessibilityIdentifier("native-digit-filter-\(digit)")
+                        .onHover { model.hoverFilter(preview, entered: enabled && $0) }
                         .help(selected && status.filterDigits.nonzeroBitCount == 1
                               ? "\(digit)　\(description)；滚动切换数字；按住 ⌘ 或 Control 点选多个数字"
                               : "\(digit)　\(description)；按住 ⌘ 或 Control 点选多个数字")
@@ -351,17 +582,29 @@ struct CandidateCountFilter: View {
     @ObservedObject var model: NativeBoardModel
     let count: Int
     let selected: Bool
+    var compact = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let tint = Color(CandidateFilterColors.accent(forCount: count, mode: colorScheme == .dark ? .dark : .light))
+        let mode: BoardColorMode = colorScheme == .dark ? .dark : .light
+        let tint = Color(CandidateFilterColors.accent(forCount: count, mode: mode))
+        let dots = model.candidateFilters.primary == .digits
+        let preview = CandidateFilterAction.count(count)
         let label = count == 2 ? "双值格" : "三值格"
         Button {
             model.toggleCountFilter(count)
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: "\(count).square").font(.system(size: 13))
-                Text(label)
+                if dots {
+                    HStack(spacing: 2) {
+                        ForEach(0..<count, id: \.self) { _ in
+                            Circle().fill(Color(CandidateFilterColors.dots(mode: mode))).frame(width: 3, height: 3)
+                        }
+                    }.frame(width: 14).accessibilityHidden(true)
+                } else {
+                    Image(systemName: "\(count).square").font(.system(size: 13)).frame(width: 14).accessibilityHidden(true)
+                }
+                if !compact { Text(label) }
             }.foregroundColor(selected ? tint : .primary)
                 .padding(.horizontal, 4).frame(height: 23)
         }
@@ -369,6 +612,7 @@ struct CandidateCountFilter: View {
         .accessibilityLabel(label).help(label)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("native-filter-count-\(count)")
+        .onHover { model.hoverFilter(preview, entered: $0) }
     }
 }
 
@@ -376,9 +620,10 @@ struct WorkbenchControlStyle: ButtonStyle {
     var selected = false
     var alignment: Alignment = .center
     var tint: Color = .accentColor
+    var scalesOnPress = false
 
     func makeBody(configuration: Configuration) -> some View {
-        StateView(configuration: configuration, selected: selected, alignment: alignment, tint: tint)
+        StateView(configuration: configuration, selected: selected, alignment: alignment, tint: tint, scalesOnPress: scalesOnPress)
     }
 
     private struct StateView: View {
@@ -386,6 +631,8 @@ struct WorkbenchControlStyle: ButtonStyle {
         let selected: Bool
         let alignment: Alignment
         let tint: Color
+        let scalesOnPress: Bool
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(\.isEnabled) private var enabled
         @Environment(\.isFocused) private var focused
         @State private var hovered = false
@@ -398,6 +645,7 @@ struct WorkbenchControlStyle: ButtonStyle {
                 .background(shape.fill(selected ? tint.opacity(active ? 0.26 : 0.16)
                     : Color.primary.opacity(!enabled ? 0 : configuration.isPressed ? 0.15 : hovered ? 0.08 : 0)))
                 .overlay(shape.strokeBorder(focused ? Color.accentColor.opacity(0.9) : selected ? tint.opacity(0.5) : .clear, lineWidth: focused ? 1.5 : 1))
+                .scaleEffect(scalesOnPress && !reduceMotion && configuration.isPressed ? 0.96 : 1)
                 .opacity(enabled ? 1 : 0.42)
                 .contentShape(Rectangle())
                 .onHover { hovered = $0 }

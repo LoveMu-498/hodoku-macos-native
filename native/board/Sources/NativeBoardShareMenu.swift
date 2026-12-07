@@ -87,7 +87,7 @@ struct NativeBoardShareMenu: View {
                                                          useZero: model.solverConfig.useZero)
                     name = model.generalOptions.localized(format.title) + "." + format.fileExtension
                 case .png:
-                    bytes = try BoardPainter.png(model.frame)
+                    bytes = try BoardPainter.png(model.interactionFrame)
                     name = "HoDoKu.png"
                 }
                 try WorkspaceSharing.shared.share(bytes, named: name, in: view, topPoint: topPoint, onShared: { [weak model = model] in

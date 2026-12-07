@@ -21,7 +21,16 @@ pub fn collect(
     }
     let kind = rule.name.as_str();
     let scope = policy.advanced.fine_scope.as_ref();
-    let steps = if basic_kind(kind) {
+    let steps = if let Some(marked) = &policy.marked_als {
+        Some(marked.search(
+            masks,
+            kind,
+            policy.all_overlap,
+            policy.all_forward_als,
+            policy.all_als_length,
+            cancelled,
+        ))
+    } else if basic_kind(kind) {
         Some(BasicState::new(values, masks).catalogue(kind))
     } else if super::uniqueness::supports(kind) || kind == "BUG_PLUS_1" {
         let unique = crate::count_solutions(values, Some(masks), 1, 1_000_000, cancelled)?

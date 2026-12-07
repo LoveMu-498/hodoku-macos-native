@@ -182,6 +182,9 @@ impl Policy {
                     "allStepsAlsChainLength" => {
                         policy.all_als_length = value.parse().map_err(|_| InvalidInput)?
                     }
+                    "markedAls" => {
+                        policy.marked_als = Some(super::als::MarkedSelection::read(value)?)
+                    }
                     _ => policy.advanced.set(key, value)?,
                 }
                 continue;

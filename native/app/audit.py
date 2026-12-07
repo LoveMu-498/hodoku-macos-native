@@ -11,6 +11,8 @@ sys.path.insert(0, str(ROOT / "script"))
 from audit_macos_bundle import audit, version
 
 bundle = Path(sys.argv[1]).resolve()
+deployment = sys.argv[2] if len(sys.argv) > 2 else "11.0"
+expected_minimum = version(deployment)
 report = audit(bundle, "arm64", runtime_only=True)
 with (bundle / "Contents/Info.plist").open("rb") as stream:
     info = plistlib.load(stream)
@@ -21,7 +23,7 @@ runtime = "Contents/Frameworks/libswift_Concurrency.dylib"
 for path, binary in report["binaries"].items():
     out = subprocess.check_output(["xcrun", "vtool", "-arch", "arm64", "-show-build", bundle / path], text=True)
     minimum = re.search(r"platform MACOS\s+minos ([0-9.]+)", out)
-    if minimum is None or version(minimum.group(1)) > (11, 0, 0):
+    if minimum is None or version(minimum.group(1)) > expected_minimum:
         report["errors"].append(f"Invalid macOS deployment target in {path}")
     else:
         binary["minimum_macos"] = minimum.group(1)
@@ -29,9 +31,13 @@ for path, binary in report["binaries"].items():
     if arches != ["arm64"]:
         report["errors"].append(f"Unexpected architecture in {path}: {arches}")
 report["minimum_macos"] = max((v.get("minimum_macos", "0") for v in report["binaries"].values()), key=version, default="0")
-if set(report["binaries"]) != {executable, runtime}:
+expected_binaries = {executable}
+if expected_minimum < (12, 0, 0) or runtime in report["binaries"]:
+    expected_binaries.add(runtime)
+if set(report["binaries"]) != expected_binaries:
     report["errors"].append("Unexpected executable or extra embedded binary")
-if version(report["minimum_macos"]) != (11, 0, 0) or info["LSMinimumSystemVersion"] != "11.0":
+if (version(report["binaries"].get(executable, {}).get("minimum_macos", "0")) != expected_minimum
+        or info["LSMinimumSystemVersion"] != deployment):
     report["errors"].append("Inconsistent macOS deployment target")
 if info["CFBundleIdentifier"] != "org.hodoku.nativecandidate":
     report["errors"].append("Unexpected candidate identifier")
@@ -66,7 +72,7 @@ else:
 entries = {str(entry.relative_to(resources)) for entry in resources.rglob("*") if entry.is_file()}
 if entries != set(expected_files) | {rust_notice, icon_name}:
     report["errors"].append("Unexpected or missing files in Resources")
-allowed = {executable, runtime, "Contents/Info.plist", "Contents/_CodeSignature/CodeResources"}
+allowed = expected_binaries | {"Contents/Info.plist", "Contents/_CodeSignature/CodeResources"}
 allowed.update("Contents/Resources/" + name for name in (*expected_files, rust_notice, icon_name))
 files = {str(item.relative_to(bundle)) for item in bundle.rglob("*") if item.is_file() or item.is_symlink()}
 if files != allowed:
