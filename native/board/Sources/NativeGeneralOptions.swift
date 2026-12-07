@@ -12,6 +12,12 @@ struct NativeGeneralOptions: Codable, Equatable {
     var onlySmallCursors = true
     var colorValues = true
     var showSudokuSolved = false
+    // Native-only, optional so settings written before this switch still decode.
+    private var purePlayModeEnabled: Bool?
+    var purePlayMode: Bool {
+        get { purePlayModeEnabled ?? false }
+        set { purePlayModeEnabled = newValue ? true : nil }
+    }
     var deleteCursorDisplay = false
     var deleteCursorDisplayLength = 1000
     var language = ""

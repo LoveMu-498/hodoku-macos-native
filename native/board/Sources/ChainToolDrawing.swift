@@ -3,9 +3,33 @@
 import CoreGraphics
 import Foundation
 
+struct ChainStrokeMetrics {
+  let width: CGFloat
+  let outline: CGFloat
+  let dash: [CGFloat]
+
+  init(strong: Bool, compact: Bool, length: CGFloat, unit: CGFloat) {
+    width = max(1.15, unit * (strong ? 0.023 : 0.021))
+    outline = max(1, unit * 0.016)
+    dash = strong ? [] : [
+      min(max(1.6, unit * (compact ? 0.046 : 0.060)), length * 0.16),
+      min(max(2.1, unit * (compact ? 0.044 : 0.072)), length * 0.16)
+    ]
+  }
+}
+
 struct ChainToolRoute {
   let start, end: CGPoint
   let controls: (CGPoint, CGPoint)?
+  var isCompact = false
+  var underpasses: [CGRect] = []
+  func underpassMask(in bounds: CGRect) -> CGPath? {
+    guard !underpasses.isEmpty else { return nil }
+    let mask = CGMutablePath()
+    mask.addRect(bounds)
+    for gap in underpasses { mask.addEllipse(in: gap) }
+    return mask
+  }
   var path: CGPath {
     let result = CGMutablePath()
     result.move(to: start)
@@ -39,6 +63,26 @@ struct ChainToolRoute {
     (0...count).map { point(CGFloat($0) / CGFloat(count)) }
   }
 
+  /// Map equal path lengths to Bézier parameters for a tip following Core Animation's strokeEnd.
+  func parameters(at fractions: [CGFloat]) -> [CGFloat] {
+    guard controls != nil else { return fractions }
+    let count = 48
+    let points = samples(count: count)
+    var distances: [CGFloat] = [0]
+    for (a, b) in zip(points, points.dropFirst()) {
+      distances.append(distances.last! + hypot(b.x - a.x, b.y - a.y))
+    }
+    let total = distances[count]
+    guard total > 0 else { return fractions }
+    return fractions.map { fraction in
+      let distance = fraction * total
+      guard let i = distances.firstIndex(where: { $0 >= distance }), i > 0 else { return 0 }
+      let span = distances[i] - distances[i - 1]
+      let step = span > 0 ? (distance - distances[i - 1]) / span : 0
+      return (CGFloat(i - 1) + step) / CGFloat(count)
+    }
+  }
+
   private func tangent(_ t: CGFloat) -> CGPoint {
     guard let (a, b) = controls else { return CGPoint(x: end.x - start.x, y: end.y - start.y) }
     let u = 1 - t
@@ -64,7 +108,18 @@ struct ChainToolRoute {
       }
       return atStart ? outside : 1 - outside
     }
-    let first = exitParameter(atStart: true), last = exitParameter(atStart: false)
+    return segment(from: exitParameter(atStart: true), to: exitParameter(atStart: false))
+  }
+
+  func prefix(_ fraction: CGFloat) -> Self {
+    guard fraction < 1 else { return self }
+    var portion = segment(from: 0, to: max(0, fraction))
+    portion.isCompact = isCompact
+    portion.underpasses = underpasses
+    return portion
+  }
+
+  private func segment(from first: CGFloat, to last: CGFloat) -> Self {
     let a = point(first), b = point(last)
     guard controls != nil else { return Self(start: a, end: b, controls: nil) }
     let da = tangent(first), db = tangent(last), scale = (last - first) / 3
@@ -106,7 +161,7 @@ struct ChainToolRoute {
     }
     return false
   }
-  func arrow(size: CGFloat, closed: Bool = true) -> CGPath {
+  func arrow(size: CGFloat) -> CGPath {
     let previous = controls?.1 ?? start
     let angle = atan2(end.y - previous.y, end.x - previous.x)
     let result = CGMutablePath()
@@ -116,8 +171,12 @@ struct ChainToolRoute {
     result.move(to: wing(-1))
     result.addLine(to: end)
     result.addLine(to: wing(1))
-    if closed { result.closeSubpath() }
+    result.closeSubpath()
     return result
+  }
+
+  func authoredArrow(unit: CGFloat, length measuredLength: CGFloat? = nil) -> CGPath {
+    arrow(size: min(unit / 6, (measuredLength ?? length) * (isCompact ? 0.62 : 0.45)))
   }
 }
 
@@ -163,7 +222,6 @@ extension ChainToolNode {
 private struct ChainRouteObstacle {
   let center: CGPoint
   let radius: CGFloat
-  let weight: Int
 
   func intersects(_ a: CGPoint, _ b: CGPoint) -> Bool {
     let dx = b.x - a.x, dy = b.y - a.y
@@ -175,109 +233,322 @@ private struct ChainRouteObstacle {
   }
 }
 
+private struct ChainRouteSegment {
+  let a, b: CGPoint
+  let dx, dy, length: CGFloat
+  let minX, minY, maxX, maxY: CGFloat
+
+  init(a: CGPoint, b: CGPoint) {
+    self.a = a
+    self.b = b
+    dx = b.x - a.x
+    dy = b.y - a.y
+    length = hypot(dx, dy)
+    minX = min(a.x, b.x)
+    minY = min(a.y, b.y)
+    maxX = max(a.x, b.x)
+    maxY = max(a.y, b.y)
+  }
+
+  func crossing(with other: Self) -> (CGPoint, CGFloat)? {
+    guard minX <= other.maxX, other.minX <= maxX,
+          minY <= other.maxY, other.minY <= maxY else { return nil }
+    let determinant = dx * other.dy - dy * other.dx
+    let sine = abs(determinant) / max(0.0001, length * other.length)
+    guard sine > 0.30 else { return nil }
+    let x = other.a.x - a.x, y = other.a.y - a.y
+    let along = (x * other.dy - y * other.dx) / determinant
+    let across = (x * dy - y * dx) / determinant
+    guard (0...1).contains(along), (0...1).contains(across) else { return nil }
+    return (CGPoint(x: a.x + dx * along, y: a.y + dy * along), sine)
+  }
+}
+
+private struct ChainRoutedEdge {
+  let path, edge: Int
+  let attachment: AnnotationObject
+  let segments: [ChainRouteSegment]
+  let extent: CGRect
+}
+
 extension ChainToolState {
-  func routes(_ g: BoardGeometry, board: NativeBoardSnapshot?) -> [[ChainToolRoute?]] {
-    guard g.unit > 0, paths.contains(where: { !$0.edges.isEmpty }) else {
-      return paths.map { Array(repeating: nil, count: $0.edges.count) }
+  func candidateRings(_ g: BoardGeometry, board: NativeBoardSnapshot?) -> [Int: CGRect] {
+    let atoms = Set(paths.lazy.flatMap(\.nodes).filter { $0.backed(by: board) }.flatMap(\.atoms))
+    func slot(_ atom: Int) -> Int {
+      let cell = atom / 10, digit = atom % 10 - 1
+      return (cell / 9 * 3 + digit / 3) * 27 + cell % 9 * 3 + digit % 3
     }
+    let slots = Dictionary(uniqueKeysWithValues: atoms.map { (slot($0), $0) })
+    return Dictionary(uniqueKeysWithValues: atoms.map { atom in
+      let center = ChainToolNode.point(atom, g)
+      let index = slot(atom)
+      var radius = g.candidateChainRing(atom).width / 2
+      for y in max(0, index / 27 - 1)...min(26, index / 27 + 1) {
+        for x in max(0, index % 27 - 1)...min(26, index % 27 + 1) {
+          guard let other = slots[y * 27 + x], other != atom else { continue }
+          let p = ChainToolNode.point(other, g)
+          let distance = hypot(p.x - center.x, p.y - center.y)
+          if distance < g.unit * 0.52 { radius = min(radius, max(g.unit * 0.109, distance * 0.265)) }
+        }
+      }
+      return (atom, CGRect(x: center.x - radius, y: center.y - radius, width: 2 * radius, height: 2 * radius))
+    })
+  }
+
+  func routes(_ g: BoardGeometry, board: NativeBoardSnapshot?, rings: [Int: CGRect]? = nil,
+              later: Set<AnnotationObject> = []) -> [[ChainToolRoute?]] {
+    var output: [[ChainToolRoute?]] = paths.map { Array(repeating: nil, count: $0.edges.count) }
+    guard g.unit > 0, paths.contains(where: { !$0.edges.isEmpty }) else { return output }
     let unit = g.unit
-    let marked = Set(paths.flatMap(\.nodes).filter { $0.backed(by: board) }.flatMap(\.atoms))
-    var obstacles = marked.sorted().map {
-      ChainRouteObstacle(center: ChainToolNode.point($0, g), radius: unit * 0.211, weight: 6)
+    let rings = rings ?? candidateRings(g, board: board)
+    let centers = rings.mapValues { CGPoint(x: $0.midX, y: $0.midY) }
+    var obstacles = rings.keys.sorted().map { atom in
+      ChainRouteObstacle(center: centers[atom]!, radius: rings[atom]!.width / 2 + unit * 0.042)
     }
+    var ordinaryDigits = [CGRect]()
     if let board {
-      for cell in board.values.indices {
-        if board.values[cell] != 0 {
+      for (cell, value) in board.values.enumerated() {
+        if value != 0 {
           let rect = g.rect(cell)
-          obstacles.append(ChainRouteObstacle(center: CGPoint(x: rect.midX, y: rect.midY),
-                                              radius: unit * 0.31, weight: 8))
+          obstacles.append(.init(center: CGPoint(x: rect.midX, y: rect.midY), radius: unit * 0.31))
           continue
         }
         let mask = board.candidates[cell] | board.userCandidates[cell]
         for digit in 1...9 where mask & NativeBoardSnapshot.bit(UInt8(digit)) != 0 {
           let atom = cell * 10 + digit
-          if !marked.contains(atom) {
-            obstacles.append(ChainRouteObstacle(center: ChainToolNode.point(atom, g),
-                                                radius: unit * 0.121, weight: 1))
+          if rings[atom] == nil {
+            let slot = g.rect(cell, digit: digit)
+            ordinaryDigits.append(slot.insetBy(dx: unit * 0.086, dy: unit * 0.049))
           }
         }
       }
     }
-    var counts: [[[Int]]: Int] = [:]
-    var ordinals: [[[Int]]: Int] = [:]
-    func key(_ a: ChainToolNode, _ b: ChainToolNode) -> [[Int]] {
-      a.atoms.description < b.atoms.description ? [a.atoms, b.atoms] : [b.atoms, a.atoms]
+    struct Edge {
+      let path, edge: Int
+      let from, to: Int
+      let attachment: AnnotationObject
+      var pair: [Int] { from < to ? [from, to] : [to, from] }
     }
-    for path in paths {
-      for i in path.edges.indices {
-        let (a, b) = path.endpoints(i)
-        if a.backed(by: board) && b.backed(by: board) { counts[key(a, b), default: 0] += 1 }
+    var edges = [Edge]()
+    var counts: [[Int]: Int] = [:]
+    var neighbors: [Int: Set<Int>] = [:]
+    for (p, path) in paths.enumerated() {
+      for e in path.edges.indices {
+        let (a, b) = path.endpoints(e)
+        guard a.atoms.allSatisfy({ rings[$0] != nil }), b.atoms.allSatisfy({ rings[$0] != nil }) else { continue }
+        let (from, to) = path.nearestEndpointAtoms(e, in: g)
+        guard from != to else { continue }
+        let edge = Edge(path: p, edge: e, from: from, to: to, attachment: .chainEdge(a.atoms, b.atoms))
+        edges.append(edge)
+        counts[edge.pair, default: 0] += 1
+        neighbors[from, default: []].insert(to)
+        neighbors[to, default: []].insert(from)
       }
     }
-    return paths.map { path in
-      path.edges.indices.map { i -> ChainToolRoute? in
-        let (a, b) = path.endpoints(i)
-        guard a.backed(by: board), b.backed(by: board) else { return nil }
-        let pair = key(a, b)
-        let forward = pair[0] == a.atoms
-        let ends = path.rawEndpoints(i, in: g)
-        let (start, end) = forward ? ends : (ends.1, ends.0)
-        let ordinal = ordinals[pair, default: 0]
-        ordinals[pair] = ordinal + 1
-        let span = CGFloat(counts[pair, default: 1] - 1) / 2
-        let lane = (CGFloat(ordinal) - span) * min(0.24, 0.52 / max(1, span))
-        guard let route = Self.route(from: start, to: end, lane: lane, geometry: g, obstacles: obstacles)
-        else { return nil }
-        return forward ? route :
-          ChainToolRoute(start: route.end, end: route.start, controls: route.controls.map { ($0.1, $0.0) })
+    let offsets = neighbors.map { (atom, connected) in
+      (atom, Self.portOffsets(at: centers[atom]!, neighbors: connected.sorted().map { ($0, centers[$0]!) }))
+    }
+    let offsetsByAtom = Dictionary(uniqueKeysWithValues: offsets)
+    var ordinals = [[Int]: Int]()
+    var placed = [ChainRoutedEdge]()
+    for edge in edges {
+      let pair = edge.pair
+      let from = pair[0], to = pair[1]
+      let forward = from == edge.from
+      let span = CGFloat(counts[pair, default: 1] - 1) / 2
+      let ordinal = ordinals[pair, default: 0]
+      ordinals[pair] = ordinal + 1
+      let distance = hypot(centers[to]!.x - centers[from]!.x, centers[to]!.y - centers[from]!.y)
+      let lane = (CGFloat(ordinal) - span) * min(0.56, distance / unit * 0.90, 0.90 / max(1, span))
+      let clearance = (rings[from]!.width / 2 + unit * 0.039, rings[to]!.width / 2 + unit * 0.039)
+      let ports = (offsetsByAtom[from]?[to], offsetsByAtom[to]?[from])
+      let target = rings[edge.to]!.insetBy(dx: -unit * 0.28, dy: -unit * 0.28)
+      let nearbyDigits = ordinaryDigits.filter { target.intersects($0) }
+      let route = Self.route(from: centers[from]!, to: centers[to]!, clearance: clearance, ports: ports,
+                             lane: lane, forward: forward, geometry: g, obstacles: obstacles,
+                             nearbyDigits: nearbyDigits, placed: placed)
+      output[edge.path][edge.edge] = route
+      placed.append(ChainRoutedEdge(path: edge.path, edge: edge.edge,
+                                    attachment: edge.attachment, segments: Self.segments(of: route, unit: unit),
+                                    extent: route.path.boundingBoxOfPath.insetBy(dx: -unit * 0.15, dy: -unit * 0.15)))
+    }
+
+    // Use the same route in both annotation layers. Only the lower stroke breaks at a crossing.
+    for first in placed.indices {
+      let a = placed[first]
+      for b in placed.dropFirst(first + 1) where a.extent.intersects(b.extent) {
+        let lower = later.contains(a.attachment) && !later.contains(b.attachment) ? b : a
+        guard let firstRoute = output[a.path][a.edge], let secondRoute = output[b.path][b.edge] else { continue }
+        let terminals = [firstRoute.start, firstRoute.end, secondRoute.start, secondRoute.end]
+        for s in a.segments {
+          for t in b.segments {
+            guard let (point, sine) = s.crossing(with: t),
+                  terminals.allSatisfy({ hypot(point.x - $0.x, point.y - $0.y) > unit * 0.16 }) else { continue }
+            let radius = unit * min(0.102, 0.046 / sine)
+            let hole = CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2)
+            if output[lower.path][lower.edge]?.underpasses.contains(where: { $0.intersects(hole) }) == false {
+              output[lower.path][lower.edge]?.underpasses.append(hole)
+            }
+          }
+        }
       }
     }
+    return output
   }
 
-  private static func route(from start: CGPoint, to end: CGPoint, lane: CGFloat, geometry: BoardGeometry,
-                            obstacles: [ChainRouteObstacle]) -> ChainToolRoute? {
+  private static func portOffsets(at center: CGPoint, neighbors: [(Int, CGPoint)]) -> [Int: CGFloat] {
+    var angles: [(atom: Int, angle: CGFloat)] = neighbors.map { atom, point in
+      let angle = atan2(point.y - center.y, point.x - center.x)
+      return (atom, angle)
+    }
+    angles.sort { $0.angle == $1.angle ? $0.atom < $1.atom : $0.angle < $1.angle }
+    guard angles.count > 1 else { return [:] }
+    // Cut the circle at its biggest gap so a cluster across ±π is treated as one.
+    var gap: CGFloat = 0
+    var first = 0
+    for i in angles.indices {
+      let after = i + 1 < angles.count ? angles[i + 1].1 : angles[0].1 + 2 * .pi
+      if after - angles[i].1 > gap { gap = after - angles[i].1; first = (i + 1) % angles.count }
+    }
+    angles = Array(angles[first...] + angles[..<first].map { ($0.0, $0.1 + 2 * .pi) })
+    var result: [Int: CGFloat] = [:]
+    var start = 0
+    while start < angles.count {
+      var end = start + 1
+      while end < angles.count && angles[end].1 - angles[end - 1].1 < 0.39 { end += 1 }
+      let count = end - start
+      if count > 1 {
+        let mean = angles[start..<end].map(\.1).reduce(0, +) / CGFloat(count)
+        let step = min(0.64, 2.18 / CGFloat(count - 1))
+        for i in start..<end {
+          let desired = mean + (CGFloat(i - start) - CGFloat(count - 1) / 2) * step
+          result[angles[i].0] = min(1.07, max(-1.07, desired - angles[i].1))
+        }
+      }
+      start = end
+    }
+    return result
+  }
+
+  private static func segments(of route: ChainToolRoute, unit: CGFloat) -> [ChainRouteSegment] {
+    let count = max(route.controls == nil ? 1 : 12, min(84, Int(ceil(route.length / (unit * 0.115)))))
+    let points = route.samples(count: count)
+    return zip(points, points.dropFirst()).map { ChainRouteSegment(a: $0, b: $1) }
+  }
+
+  private static func route(from start: CGPoint, to end: CGPoint, clearance: (CGFloat, CGFloat),
+                            ports: (CGFloat?, CGFloat?), lane: CGFloat, forward: Bool, geometry: BoardGeometry,
+                            obstacles: [ChainRouteObstacle], nearbyDigits: [CGRect],
+                            placed: [ChainRoutedEdge]) -> ChainToolRoute {
     let unit = geometry.unit
     let dx = end.x - start.x, dy = end.y - start.y
     let distance = hypot(dx, dy)
-    guard distance > 0 else { return nil }
     let vx = dx / distance, vy = dy / distance
-    let lead = min(distance / 3, unit * 0.65)
-    let clearance = (geometry.candidateChainRing(1, scale: 1.08).width / 2) + unit * 0.036
-    let short = distance < unit * 0.59
+    let angle = atan2(dy, dx)
+    let compact = distance < unit * 0.52
     let side: CGFloat = lane < 0 ? -1 : 1
-    let firstBend = short ? lane + side * 0.32 : lane
+    let preferred = lane == 0 && distance < unit * 0.39 ? 0.18 : lane
+    let bends: [CGFloat] = lane == 0
+      ? [preferred, -preferred, 0.15, -0.15, 0.25, -0.25, 0.40, -0.40, 0.62, -0.62]
+      : [preferred, preferred + side * 0.16, preferred + side * 0.29, preferred + side * 0.44]
+    var shapes = bends.map { ($0, $0) }
+    if lane == 0 && distance > unit * 1.6 {
+      for bend: CGFloat in [0.25, -0.25, 0.40, -0.40, 0.62, -0.62] {
+        shapes.append((0, bend))
+        shapes.append((bend, 0))
+      }
+    }
+    let interior = geometry.bounds.insetBy(dx: unit * 0.028, dy: unit * 0.028)
     let near = obstacles.filter { obstacle in
-      let q = obstacle.center
-      guard q != start, q != end else { return false }
-      let x = q.x - start.x, y = q.y - start.y
+      let p = obstacle.center
+      guard hypot(p.x - start.x, p.y - start.y) > 0.01, hypot(p.x - end.x, p.y - end.y) > 0.01 else { return false }
+      let x = p.x - start.x, y = p.y - start.y
       let along = x * vx + y * vy
-      return along > -obstacle.radius && along < distance + obstacle.radius
-        && abs(-x * vy + y * vx) < unit * 1.15 + obstacle.radius
+      return along > -unit * 0.29 && along < distance + unit * 0.29
+        && abs(-x * vy + y * vx) < unit * 1.36
     }
 
-    var best: (route: ChainToolRoute, cost: Int)?
-    let interior = geometry.bounds.insetBy(dx: unit * 0.03, dy: unit * 0.03)
-    let bends = [firstBend] + [0.22, 0.32, 0.55, 0.80, 1.05].flatMap { [lane + side * $0, lane - side * $0] }
-    for bend in bends {
-      let offset = bend * unit
-      let controls: (CGPoint, CGPoint)? = bend == 0 ? nil : (
-        CGPoint(x: start.x + vx * lead - vy * offset, y: start.y + vy * lead + vx * offset),
-        CGPoint(x: end.x - vx * lead - vy * offset, y: end.y - vy * lead + vx * offset)
-      )
-      guard let route = ChainToolRoute(start: start, end: end, controls: controls).trimmed(clearance: clearance)
-      else { continue }
-      let samples = route.samples(count: route.controls == nil ? 1 : max(12, Int(ceil(distance / (unit * 0.14)))))
-      var cost = samples.allSatisfy { interior.contains($0) } ? 0 : 24
-      if let best, cost >= best.cost { continue }
-      let segments = Array(zip(samples, samples.dropFirst()))
-      let extent = route.path.boundingBoxOfPath.insetBy(dx: -unit * 0.31, dy: -unit * 0.31)
-      for obstacle in near where extent.contains(obstacle.center) {
-        if segments.contains(where: { obstacle.intersects($0.0, $0.1) }) { cost += obstacle.weight }
-        if let best, cost >= best.cost { break }
+    let passesFilledDigit = near.contains { $0.radius > unit * 0.28 && $0.intersects(start, end) }
+
+    func candidate(firstBend: CGFloat, lastBend: CGFloat) -> ChainToolRoute {
+      let scale = min(0.30, max(0.14, distance / unit * 0.40))
+      let limit: CGFloat = compact ? 1.22 : 1.07
+      let laneOffset = atan2(lane, scale)
+      // Once a candidate's fan is allocated, obstacle avoidance cannot move its entry angle.
+      let ahead = min(limit, max(-limit, ports.0.map { $0 + laneOffset } ?? atan2(firstBend, scale)))
+      let behind = min(limit, max(-limit, ports.1.map { $0 - laneOffset } ?? -atan2(lastBend, scale)))
+      let startAngle = angle + ahead, endAngle = angle + .pi + behind
+      let ax = cos(startAngle), ay = sin(startAngle), bx = cos(endAngle), by = sin(endAngle)
+      let a = CGPoint(x: start.x + clearance.0 * ax, y: start.y + clearance.0 * ay)
+      let b = CGPoint(x: end.x + clearance.1 * bx, y: end.y + clearance.1 * by)
+      if ahead == 0 && behind == 0 { return ChainToolRoute(start: a, end: b, controls: nil, isCompact: compact) }
+      // Bound the bow of a long link. A filled cell needs more room than a candidate ring.
+      let limitArm = unit * (passesFilledDigit ? 0.66 : 0.46)
+      func arm(_ bend: CGFloat, angle: CGFloat) -> CGFloat {
+        let length = min(distance * 0.44, unit * (0.30 + abs(bend) * 0.50), limitArm)
+        let gap = max(0.001, (b.x - a.x) * vx + (b.y - a.y) * vy)
+        return compact ? min(length, 0.37 * gap / max(0.08, cos(angle))) : length
       }
-      if cost == 0 { return route }
-      if best == nil || cost < best!.cost { best = (route, cost) }
+      let firstArm = arm(firstBend, angle: ahead)
+      let lastArm = arm(lastBend, angle: behind)
+      return ChainToolRoute(start: a, end: b, controls: (
+        CGPoint(x: a.x + firstArm * ax, y: a.y + firstArm * ay),
+        CGPoint(x: b.x + lastArm * bx, y: b.y + lastArm * by)), isCompact: compact)
     }
-    return best?.route
+
+    func directed(_ route: ChainToolRoute) -> ChainToolRoute {
+      guard !forward else { return route }
+      return ChainToolRoute(start: route.end, end: route.start, controls: route.controls.map { ($0.1, $0.0) },
+                            isCompact: route.isCompact)
+    }
+
+    var best = directed(candidate(firstBend: preferred, lastBend: preferred))
+    var bestScore: CGFloat = .infinity
+    for (order, shape) in shapes.enumerated() {
+      let route = directed(candidate(firstBend: shape.0, lastBend: shape.1))
+      let bounds = route.path.boundingBoxOfPath
+      let extent = bounds.insetBy(dx: -unit * 0.16, dy: -unit * 0.16)
+      let bendCost = abs(shape.0 - preferred) + abs(shape.1 - preferred)
+      var score = CGFloat(order) * 0.035 + bendCost * 1.8
+      if compact { score += max(0, 0.19 - route.length / unit) * 24 }
+      if !interior.contains(bounds) { score += 34 }
+      // All remaining terms are penalties. A candidate that already loses cannot win.
+      if score >= bestScore { continue }
+      let line = segments(of: route, unit: unit)
+      for obstacle in near where bounds.insetBy(dx: -obstacle.radius, dy: -obstacle.radius).contains(obstacle.center) {
+        if line.contains(where: { obstacle.intersects($0.a, $0.b) }) { score += 8 }
+        if score >= bestScore { break }
+      }
+      if score >= bestScore { continue }
+
+      if !nearbyDigits.isEmpty {
+        // Ordinary digits only steer the arrowhead. The board clips the shaft behind glyphs.
+        let head = route.authoredArrow(unit: unit).boundingBoxOfPath.insetBy(dx: -unit * 0.012, dy: -unit * 0.012)
+        score += 5 * CGFloat(nearbyDigits.filter { head.intersects($0) }.count)
+      }
+      if score >= bestScore { continue }
+      let previous = placed.filter { $0.extent.intersects(extent) }
+      let probeRadius = unit * 0.128
+      var crowded: CGFloat = 0
+      for s in line {
+        let length = s.length
+        guard length > 0 else { continue }
+        let middle = CGPoint(x: (s.a.x + s.b.x) / 2, y: (s.a.y + s.b.y) / 2)
+        if hypot(middle.x - start.x, middle.y - start.y) < clearance.0 + unit * 0.095 ||
+           hypot(middle.x - end.x, middle.y - end.y) < clearance.1 + unit * 0.095 { continue }
+        let probe = ChainRouteObstacle(center: middle, radius: probeRadius)
+        if previous.contains(where: { edge in
+          edge.extent.contains(middle) && edge.segments.contains { t in
+            t.minX < middle.x + probeRadius && t.maxX > middle.x - probeRadius
+              && t.minY < middle.y + probeRadius && t.maxY > middle.y - probeRadius
+              && abs(s.dx * t.dx + s.dy * t.dy) > 0.89 * length * t.length && probe.intersects(t.a, t.b)
+          }
+        }) { crowded += length }
+      }
+      score += 15 * crowded / max(unit * 0.17, route.length)
+      if score < bestScore { best = route; bestScore = score }
+      if score == 0 { break }
+    }
+    return best
   }
 }

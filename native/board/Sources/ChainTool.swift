@@ -3,9 +3,33 @@
 import CoreGraphics
 import Foundation
 
+struct ChainToolALSOrigin: Codable, Hashable {
+  let group: Int
+  let cells: [Int]
+
+  init(_ als: BoxALS) {
+    group = als.group
+    cells = als.cells.sorted()
+  }
+
+  func contains(_ atoms: [Int]) -> Bool {
+    (0..<6).contains(group) && (1...8).contains(cells.count) && cells == Set(cells).sorted()
+      && cells.allSatisfy((0..<81).contains) && atoms.allSatisfy { cells.contains($0 / 10) }
+      && Set(atoms.map { $0 % 10 }).count == 1
+  }
+
+  func resolve(on board: NativeBoardSnapshot) -> BoxALS? {
+    guard (0..<6).contains(group), cells.allSatisfy((0..<81).contains) else { return nil }
+    let members = Set(cells)
+    guard let als = BoxALS(group: group, cells: members, board: board), als.cells == members else { return nil }
+    return als
+  }
+}
+
 struct ChainToolNode: Codable, Hashable {
   var atoms: [Int]
   var color: Int
+  var als: ChainToolALSOrigin? = nil
   var label: String {
     atoms.map { a in "R\(a / 10 / 9 + 1)C\(a / 10 % 9 + 1)(\(a % 10))" }.joined(separator: "、")
   }
@@ -17,19 +41,35 @@ struct ChainToolNode: Codable, Hashable {
     !atoms.isEmpty && atoms == Array(Set(atoms)).sorted()
       && atoms.allSatisfy {
         (0..<81).contains($0 / 10) && (1...9).contains($0 % 10)
-      } && (0..<6).contains(color)
+      } && (0..<6).contains(color) && (als?.contains(atoms) ?? true)
   }
 }
 
 struct ChainToolEdge: Codable, Equatable {
+  struct InkOrigin: Codable, Equatable {
+    let recordID: UUID
+    let confirmedBoard: NativeBoardSnapshot
+  }
   var strong: Bool
   var color: Int
+  var inkOrigin: InkOrigin? = nil
+}
+
+struct ChainToolRelation: Hashable {
+  private let endpoints: [[Int]]
+  private let strong: Bool
+
+  init(_ a: ChainToolNode, _ b: ChainToolNode, strong: Bool) {
+    endpoints = a.atoms.lexicographicallyPrecedes(b.atoms) ? [a.atoms, b.atoms] : [b.atoms, a.atoms]
+    self.strong = strong
+  }
 }
 
 struct ChainToolPath: Codable, Equatable {
   var nodes: [ChainToolNode]
   var edges: [ChainToolEdge]
   var closed: Bool
+  var premise: ChainPremise? = nil
 
   func endpoints(_ i: Int) -> (ChainToolNode, ChainToolNode) {
     (nodes[i], nodes[(i + 1) % nodes.count])
@@ -38,6 +78,7 @@ struct ChainToolPath: Codable, Equatable {
     !nodes.isEmpty && nodes.allSatisfy { $0.validate() } && (!closed || nodes.count >= 3)
       && edges.count == nodes.count - (closed ? 0 : 1)
       && edges.allSatisfy { (0..<6).contains($0.color) }
+      && (premise.map { (try? $0.validate()) != nil } ?? true)
   }
 
   func cut(edges removed: Set<Int>, members: [Int: Set<Int>], deleteGroup: Int?) -> [Self] {
@@ -47,6 +88,12 @@ struct ChainToolPath: Codable, Equatable {
       let keep = nodes[index].atoms.filter { !hit.contains($0) }
       if !keep.isEmpty {
         copy.nodes[index].atoms = keep
+        if keep != nodes[index].atoms {
+          copy.nodes[index].als = nil
+          for i in edges.indices where edges[i].inkOrigin != nil && (i == index || (i + 1) % nodes.count == index) {
+            cuts.insert(i)
+          }
+        }
         continue
       }
       if nodes.count == 1 { return [] }
@@ -64,7 +111,7 @@ struct ChainToolPath: Codable, Equatable {
         fragment = nil
       } else {
         let (left, right) = copy.endpoints(i)
-        if fragment == nil { fragment = Self(nodes: [left], edges: [], closed: false) }
+        if fragment == nil { fragment = Self(nodes: [left], edges: [], closed: false, premise: premise) }
         fragment!.nodes.append(right)
         fragment!.edges.append(edges[i])
       }
@@ -73,26 +120,24 @@ struct ChainToolPath: Codable, Equatable {
     if let group = deleteGroup {
       for node in nodes
       where node.color != group && !parts.contains(where: { $0.nodes.contains(node) }) {
-        parts.append(Self(nodes: [node], edges: [], closed: false))
+        parts.append(Self(nodes: [node], edges: [], closed: false, premise: premise))
       }
     }
     return parts
   }
 
-  func rawEndpoints(_ index: Int, in g: BoardGeometry) -> (CGPoint, CGPoint) {
+  func nearestEndpointAtoms(_ index: Int, in g: BoardGeometry) -> (Int, Int) {
     let (a, b) = endpoints(index)
-    var nearest: (CGPoint, CGPoint, CGFloat)?
+    var nearest: (Int, Int, CGFloat)?
     for x in a.atoms {
       let p = ChainToolNode.point(x, g)
       for y in b.atoms where x != y {
         let q = ChainToolNode.point(y, g)
         let d = hypot(q.x - p.x, q.y - p.y)
-        if nearest == nil || d < nearest!.2 { nearest = (p, q, d) }
+        if nearest == nil || d < nearest!.2 { nearest = (x, y, d) }
       }
     }
-    let p = nearest?.0 ?? ChainToolNode.point(a.atoms[0], g)
-    let q = nearest?.1 ?? ChainToolNode.point(b.atoms[0], g)
-    return (p, q)
+    return (nearest?.0 ?? a.atoms[0], nearest?.1 ?? b.atoms[0])
   }
 }
 
@@ -105,6 +150,7 @@ struct ChainToolAssembly {
     case "CONFLICTING_EDGE": return "同一对节点有两种关系，请保留一种"
     case "DISCONNECTED_INPUT": return "先把链段连起来"
     case "INVALID_GROUP": return "检查链节点对应的候选数"
+    case "CONFLICTING_PREMISES": return "链段的假设条件不同，请分别推理"
     default: return "先连起两个候选节点"
     }
   }
@@ -120,6 +166,19 @@ struct ChainToolState: Codable, Equatable {
   var paths: [ChainToolPath] = []
   var active: Int?
   var nextStrong = true
+
+  var activePremise: ChainPremise? { active.flatMap { paths[$0].premise } }
+  var displayedPremise: ChainPremise? {
+    if active != nil { return activePremise }
+    guard paths.contains(where: { $0.premise != nil }) else { return nil }
+    return assembled()?.premise
+  }
+
+  @discardableResult mutating func setActivePremise(_ premise: ChainPremise?) -> Bool {
+    guard let active, paths[active].premise != premise else { return false }
+    paths[active].premise = premise
+    return true
+  }
 
   func validate() throws {
     guard paths.allSatisfy(\.valid), active.map(paths.indices.contains) ?? true else {
@@ -149,6 +208,7 @@ struct ChainToolState: Codable, Equatable {
     if adjoiningEdges.count == 1 { nextStrong = !adjoiningEdges[0].strong }
     if let existingStart {
       active = existingStart
+      if node.als != nil { paths[existingStart].nodes[0] = node }
     } else {
       append(node, group: node.color)
     }
@@ -156,7 +216,7 @@ struct ChainToolState: Codable, Equatable {
 
   private struct Link {
     let a, b: [Int]
-    let edge: ChainToolEdge
+    var edge: ChainToolEdge
     func other(_ node: [Int]) -> [Int] { node == a ? b : a }
   }
 
@@ -195,9 +255,13 @@ struct ChainToolState: Codable, Equatable {
     func failure(_ kind: String) -> ChainToolAssembly {
       ChainToolAssembly(path: nil, problem: kind)
     }
+    let premises = paths.compactMap(\.premise)
+    guard premises.allSatisfy({ $0 == premises.first }) else { return failure("CONFLICTING_PREMISES") }
     for path in paths {
       guard path.valid else { return failure("INVALID_GROUP") }
-      for n in path.nodes { vertices[n.atoms] = n }
+      for n in path.nodes {
+        if n.als != nil || vertices[n.atoms]?.als == nil { vertices[n.atoms] = n }
+      }
       for i in path.edges.indices {
         let (a, b) = path.endpoints(i)
         guard a.atoms != b.atoms else { return failure("DUPLICATE_NODE") }
@@ -205,6 +269,9 @@ struct ChainToolState: Codable, Equatable {
         if let previous = identities[id] {
           if links[previous].edge.strong != path.edges[i].strong {
             return failure("CONFLICTING_EDGE")
+          }
+          if links[previous].edge.inkOrigin == nil, path.edges[i].inkOrigin != nil {
+            links[previous].edge.inkOrigin = path.edges[i].inkOrigin
           }
         } else {
           identities[id] = links.count
@@ -242,7 +309,7 @@ struct ChainToolState: Codable, Equatable {
       current = links[next].other(current)
     } while current != nodes[0].atoms
     return ChainToolAssembly(
-      path: ChainToolPath(nodes: nodes, edges: edges, closed: ends.isEmpty), problem: "NONE")
+      path: ChainToolPath(nodes: nodes, edges: edges, closed: ends.isEmpty, premise: premises.first), problem: "NONE")
   }
 
   func groups(at atom: Int) -> [ChainToolNode] {
@@ -259,7 +326,7 @@ struct ChainToolState: Codable, Equatable {
     return groups(at: c * 10 + d).count > 1
   }
 
-  mutating func append(_ selected: ChainToolNode, group: Int, expand: Bool = false) {
+  mutating func append(_ selected: ChainToolNode, group: Int, expand: Bool = false, inkOrigin: ChainToolEdge.InkOrigin? = nil) {
     var n = selected
     guard let i = active else {
       paths.append(ChainToolPath(nodes: [n], edges: [], closed: false))
@@ -270,9 +337,16 @@ struct ChainToolState: Codable, Equatable {
     if expand {
       let atoms = Set(tail.atoms).union(n.atoms).sorted()
       guard atoms != tail.atoms else { return }
+      guard !paths.contains(where: { path in
+        path.edges.indices.contains { edge in
+          let (a, b) = path.endpoints(edge)
+          return path.edges[edge].inkOrigin != nil && (a.atoms == tail.atoms || b.atoms == tail.atoms)
+        }
+      }) else { return }
       for p in paths.indices {
         for j in paths[p].nodes.indices where paths[p].nodes[j].atoms == tail.atoms {
           paths[p].nodes[j].atoms = atoms
+          paths[p].nodes[j].als = nil
         }
       }
       return
@@ -281,12 +355,19 @@ struct ChainToolState: Codable, Equatable {
     let closes = paths[i].nodes.count >= 3 && paths[i].nodes.first?.atoms == n.atoms
     guard closes || !paths[i].nodes.contains(where: { $0.atoms == n.atoms }) else { return }
     n.color = group
-    paths[i].edges.append(ChainToolEdge(strong: nextStrong, color: group))
+    paths[i].edges.append(ChainToolEdge(strong: nextStrong, color: group, inkOrigin: inkOrigin))
     paths[i].closed = closes
     nextStrong.toggle()
     if !closes {
       paths[i].nodes.append(n)
       joinEndpoints()
+    }
+  }
+
+  mutating func removeRecordedInkEdges() {
+    for i in paths.indices.reversed() {
+      let edges = Set(paths[i].edges.indices.filter { paths[i].edges[$0].inkOrigin != nil })
+      if !edges.isEmpty { applyCut(path: i, edges: edges, members: [:], group: nil) }
     }
   }
 
@@ -338,6 +419,7 @@ struct ChainToolState: Codable, Equatable {
   mutating func flipLatest() {
     if let (p, e) = latestEdge {
       paths[p].edges[e].strong.toggle()
+      paths[p].edges[e].inkOrigin = nil
       synchronize()
     }
   }
@@ -356,19 +438,27 @@ struct ChainToolState: Codable, Equatable {
       active = oldActive + fragments.count - 1
     }
   }
+  private func matchesBacktrack(_ path: ChainToolPath, group: Int) -> Bool {
+    path.edges.contains { $0.color == group } || (path.nodes.count == 1 && path.nodes[0].color == group)
+  }
+
+  func canBacktrack(deleteGroup: Int?) -> Bool {
+    guard let group = deleteGroup else { return !paths.isEmpty }
+    return paths.contains { matchesBacktrack($0, group: group) }
+  }
+
   mutating func backtrack(deleteGroup: Int?) {
     guard !paths.isEmpty else { return }
     for i in orderedIndices.reversed() {
       let path = paths[i]
       if let group = deleteGroup {
+        guard matchesBacktrack(path, group: group) else { continue }
         if let e = path.edges.lastIndex(where: { $0.color == group }) {
           if e != path.edges.count - 1 || (!path.closed && path.nodes.last?.color != group) {
             applyCut(path: i, edges: [e], members: [:], group: group)
             synchronize()
             return
           }
-        } else if path.nodes.count != 1 || path.nodes[0].color != group {
-          continue
         }
       }
       if active != i {
@@ -407,6 +497,7 @@ struct ChainToolState: Codable, Equatable {
     } else {
       let tail = latestEdge
       paths[p].edges[e].strong.toggle()
+      paths[p].edges[e].inkOrigin = nil
       if tail?.0 == p && tail?.1 == e { synchronize() }
     }
   }
@@ -449,7 +540,10 @@ struct ChainToolState: Codable, Equatable {
           tailHit = true
         }
       } else {
-        for e in edges { paths[i].edges[e].strong.toggle() }
+        for e in edges {
+          paths[i].edges[e].strong.toggle()
+          paths[i].edges[e].inkOrigin = nil
+        }
         if latest?.0 == i, let e = latest?.1, edges.contains(e) { tailHit = true }
       }
     }
@@ -493,57 +587,95 @@ struct ChainToolState: Codable, Equatable {
     }
   }
 
-  func draw(
-    in c: CGContext, geometry g: BoardGeometry, board: NativeBoardSnapshot? = nil,
-    visual: NativeBoardAppearance = .init(), includesGroupBands: Bool = true,
+  func drawEdges(
+    in c: CGContext, geometry g: BoardGeometry, routed: [[ChainToolRoute?]],
+    visual: NativeBoardAppearance = .init(),
+    invalidRelations: Set<ChainToolRelation> = [],
+    hiddenEdge: BoardChainMotion.Position? = nil,
     visible: (AnnotationObject) -> Bool = { _ in true }
   ) {
     c.saveGState()
     defer { c.restoreGState() }
-    let routed = routes(g, board: board)
     c.setLineCap(.round)
     c.setLineJoin(.round)
-    var seen = Set<ChainToolNode>()
-    let nodes = paths.flatMap(\.nodes).filter {
-      $0.backed(by: board) && visible(.chainNode($0.atoms)) && seen.insert($0).inserted
-    }
-    if includesGroupBands { drawGroupBands(in: c, geometry: g, board: board, visual: visual, visible: visible) }
+    let outlineColor = visual.color("defaultCellColor", alpha: 0.94)
+    var strokeColors: [Int: CGColor] = [:]
     for (j, path) in paths.enumerated() {
       for (i, edge) in path.edges.enumerated() {
         let (a, b) = path.endpoints(i)
-        guard visible(.chainEdge(a.atoms, b.atoms)), let route = routed[j][i] else { continue }
-        let color = visual.annotationColor(edge.color)
-        let width = edge.strong ? max(1.2, g.unit * 0.026) : max(0.95, g.unit * 0.021)
-        let length = route.length
-        let dash: [CGFloat] = edge.strong ? [] : [
-          min(max(2, g.unit * 0.060), length * 0.16), min(max(2.6, g.unit * 0.072), length * 0.22)
-        ]
-        let arrow = route.arrow(size: min(max(3, g.unit * 0.092), length * 0.32), closed: edge.strong)
-        c.setLineDash(phase: 0, lengths: dash)
-        c.setStrokeColor(visual.color("defaultCellColor", alpha: 0.94))
-        c.setLineWidth(width + max(1, g.unit * 0.016))
-        c.addPath(route.path)
-        c.strokePath()
-        c.setStrokeColor(color)
-        c.setLineWidth(width)
-        c.addPath(route.path)
-        c.strokePath()
-        c.setLineDash(phase: 0, lengths: [])
-        c.addPath(arrow)
-        if edge.strong {
-          c.setFillColor(color)
-          c.fillPath()
+        guard hiddenEdge != .init(path: j, edge: i), visible(.chainEdge(a.atoms, b.atoms)),
+              let route = routed[j][i] else { continue }
+        let invalid = !invalidRelations.isEmpty && invalidRelations.contains(ChainToolRelation(a, b, strong: edge.strong))
+        let swatch = invalid ? -1 : edge.color * 2 + (edge.strong ? 0 : 1)
+        let color: CGColor
+        if let cached = strokeColors[swatch] {
+          color = cached
         } else {
-          c.strokePath()
+          color = visual.chainStrokeColor(edge, invalid: invalid)
+          strokeColors[swatch] = color
         }
+        Self.drawEdge(edge, on: route, color: color, geometry: g, in: c, outlineColor: outlineColor)
       }
     }
+  }
+
+  func drawCandidateRings(in c: CGContext, geometry g: BoardGeometry, rings: [Int: CGRect],
+                          visual: NativeBoardAppearance, visible: (AnnotationObject) -> Bool) {
+    c.saveGState()
+    defer { c.restoreGState() }
     c.setLineDash(phase: 0, lengths: [])
-    for node in nodes {
+    c.setLineWidth(max(0.65, g.unit * 0.014))
+    var seen = Set<ChainToolNode>()
+    for node in paths.lazy.flatMap(\.nodes)
+    where visible(.chainNode(node.atoms)) && seen.insert(node).inserted {
+      guard node.atoms.allSatisfy({ rings[$0] != nil }) else { continue }
       c.setStrokeColor(visual.annotationColor(node.color))
-      c.setLineWidth(max(0.65, g.unit * 0.014))
-      for atom in node.atoms { c.strokeEllipse(in: g.candidateChainRing(atom)) }
+      for atom in node.atoms {
+        if let ring = rings[atom] { c.strokeEllipse(in: ring) }
+      }
     }
+  }
+
+  private static func drawEdge(_ edge: ChainToolEdge, on route: ChainToolRoute,
+                               color: CGColor, geometry g: BoardGeometry, in c: CGContext,
+                               outlineColor: CGColor) {
+    let length = route.length
+    let shaft = route.path
+    let head = route.authoredArrow(unit: g.unit, length: length)
+    let metrics = ChainStrokeMetrics(strong: edge.strong, compact: route.isCompact, length: length, unit: g.unit)
+    let width = metrics.width, outline = metrics.outline, dash = metrics.dash
+    let clipped = !route.underpasses.isEmpty
+    if clipped {
+      c.saveGState()
+      // Restrict the gap mask to the area this arrow can paint.
+      let margin = width + outline + 2
+      let painted = shaft.boundingBoxOfPath.union(head.boundingBoxOfPath).insetBy(dx: -margin, dy: -margin)
+      c.clip(to: painted)
+      let mask = CGMutablePath()
+      mask.addRect(g.bounds)
+      for hole in route.underpasses { mask.addEllipse(in: hole) }
+      c.addPath(mask)
+      c.clip(using: .evenOdd)
+    }
+    c.setLineDash(phase: 0, lengths: dash)
+    c.setStrokeColor(outlineColor)
+    c.setLineWidth(width + outline)
+    c.addPath(shaft)
+    c.strokePath()
+    c.setLineDash(phase: 0, lengths: [])
+    c.setLineWidth(outline)
+    c.addPath(head)
+    c.strokePath()
+    c.setStrokeColor(color)
+    c.setLineWidth(width)
+    c.setLineDash(phase: 0, lengths: dash)
+    c.addPath(shaft)
+    c.strokePath()
+    c.setLineDash(phase: 0, lengths: [])
+    c.addPath(head)
+    c.setFillColor(color)
+    c.fillPath()
+    if clipped { c.restoreGState() }
   }
 }
 
@@ -553,6 +685,8 @@ extension ChainToolState {
     var changed = false
     for i in paths.indices.reversed() {
       let original = paths[i]
+      // Recheck the whole submitted chain rather than silently changing an ALS proposition.
+      if original.nodes.contains(where: { $0.als != nil }) { continue }
       func present(_ a: Int) -> Bool {
         board.values[a / 10] == 0
           && (board.candidates[a / 10] | board.userCandidates[a / 10])

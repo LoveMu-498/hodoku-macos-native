@@ -7,14 +7,51 @@ struct NativeBoardStatusBar: View {
     @ObservedObject var model: NativeBoardModel
     let status: NativeBoardStatus
     let saveExport: ((NativeBoardExport) -> Void)?
+    let effects: BoardCandidateEffects
     var restoreHint: (() -> Void)? = nil
+    var restoreBoardFocus: () -> Void = {}
 
     @Environment(\.colorScheme) private var colorScheme
+    @StateObject private var scoreJob = BoardProgressScoreJob()
     @State private var reviewHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var editable: Bool { model.canEdit && model.frozen == nil }
 
+    private var displayedBoard: NativeBoardSnapshot { model.frozen?.page.board ?? model.progress.current.board }
+    private var scoreBasis: NativeBoardProgressScore.Basis? {
+        guard model.writable, model.progress.extra?.editingClues != true else { return nil }
+        return .init(board: displayedBoard, config: model.solverConfig)
+    }
+
+    private var hypothesisAccent: Color {
+        guard let group = model.heldSourceGroup else { return .accentColor }
+        let background = NativeBoardAppearance.cgColor(colorScheme == .dark ? 0xff29252c : 0xfff6f3f8)
+        return Color(model.visual.hypothesisPreviewColor(group, over: background))
+    }
+
     var body: some View {
+        let basis = scoreBasis
+        let board = displayedBoard
+        let earned = scoreJob.score(on: board, matching: basis)
+        return Group {
+            if let preview = model.heldReturnPreview {
+                heldReturnQuestion(preview)
+            } else {
+                ordinaryStatus(board: board, earned: earned)
+            }
+        }.frame(height: 34).background(Color(NSColor.windowBackgroundColor))
+            .onAppear { scoreJob.load(basis) }
+            .onReceive(scoreJob.$result) { model.feedbackReferencePath = $0 }
+            .onChange(of: basis) { scoreJob.load($0) }
+            .onChange(of: model.heldReturnPending) { if $0 { model.showingBoardSummary = false } }
+            .onDisappear {
+                model.showingBoardSummary = false
+                scoreJob.cancel()
+            }
+    }
+
+    private func ordinaryStatus(board: NativeBoardSnapshot, earned: Int?) -> some View {
         GeometryReader { bounds in
             let wide = bounds.size.width >= 660
             HStack(spacing: wide ? 8 : 5) {
@@ -37,10 +74,15 @@ struct NativeBoardStatusBar: View {
                 .help("查看解题摘要")
                 .accessibilityIdentifier("native-board-status")
                 .accessibilityAddTraits(model.showingBoardSummary ? .isSelected : [])
-                .popover(isPresented: $model.showingBoardSummary, arrowEdge: .top) { details }
+                .popover(isPresented: $model.showingBoardSummary, arrowEdge: .top) { details(board: board, earned: earned) }
 
-                Text("\(status.filled)/81").font(.system(size: 12).monospacedDigit()).foregroundColor(.secondary)
-                    .accessibilityLabel("已填 \(status.filled) 格，共 81 格").help("已填 \(status.filled) 格")
+                BoardProgressFeedbackReadout(
+                    reading: .init(filled: status.filled, earned: earned),
+                    board: board, wide: wide, effects: effects, general: model.generalOptions,
+                    enabled: !model.generalOptions.purePlayMode && model.frozen == nil
+                )
+                .id(model.recorder?.document.id)
+
                 if let selection = status.selection {
                     Text(selection).font(.system(size: 12).monospacedDigit()).foregroundColor(.secondary)
                         .fixedSize().accessibilityIdentifier("native-selection-status")
@@ -53,6 +95,14 @@ struct NativeBoardStatusBar: View {
                 }
                 Spacer(minLength: 2)
                 annotationStatus
+                if let summary = model.heldStatusSummary {
+                    Text(verbatim: summary)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(hypothesisAccent)
+                        .layoutPriority(1)
+                        .help(Text(verbatim: summary))
+                        .accessibilityIdentifier("native-hypothesis-status")
+                }
                 BoardElapsedTime(model: model)
                     .layoutPriority(1)
                 Button {
@@ -90,22 +140,86 @@ struct NativeBoardStatusBar: View {
                     .disabled(!model.canEdit)
             }.lineLimit(1).font(.system(size: 12)).buttonStyle(WorkbenchControlStyle())
                 .padding(.horizontal, wide ? 12 : 8).frame(width: bounds.size.width, height: bounds.size.height)
-        }.frame(height: 34).background(Color(NSColor.windowBackgroundColor))
-            .onDisappear { model.showingBoardSummary = false }
+        }
+    }
+
+    @ViewBuilder private func heldReturnQuestion(_ preview: HeldReturnPreview) -> some View {
+        if #available(macOS 12, *) {
+            HeldReturnFocus(attention: model.heldReturnAttention) { focus in
+                heldReturnContent(preview, focus: focus)
+            }
+        } else {
+            // Big Sur retains the same buttons, keyboard shortcuts and AppKit routing.
+            heldReturnContent(preview, focus: { view, _ in view })
+        }
+    }
+
+    private func heldReturnContent(
+        _ preview: HeldReturnPreview, focus: (AnyView, HeldReturnFocusTarget) -> AnyView
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6)
+        let attention = model.heldReturnAttention
+        return HStack(spacing: 8) {
+            Image(systemName: attention ? "arrow.down.circle.fill" : "arrow.turn.down.right")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(hypothesisAccent).frame(width: 18).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 0) {
+                focus(AnyView(Text(verbatim: preview.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityValue(Text(verbatim: preview.detail))
+                    .accessibilityIdentifier("native-hypothesis-return-prompt")), .question)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(verbatim: preview.detail).font(.system(size: 11).monospacedDigit()).fixedSize()
+                        .accessibilityIdentifier("native-hypothesis-return-targets")
+                }
+                .frame(height: 14)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(Text(verbatim: preview.detail))
+            focus(AnyView(Button {
+                model.resolveHeldReturn(convert: false)
+                restoreBoardFocus()
+            } label: {
+                Text("放弃返回").padding(.horizontal, 6).fixedSize()
+            }
+            .buttonStyle(WorkbenchControlStyle())
+            .keyboardShortcut(.escape, modifiers: [])
+            .help("放弃返回（Esc）")
+            .accessibilityIdentifier("native-hypothesis-return-discard")), .discard)
+            focus(AnyView(Button {
+                model.resolveHeldReturn(convert: true)
+                restoreBoardFocus()
+            } label: {
+                Text("转换并返回").fontWeight(.semibold).padding(.horizontal, 6).fixedSize()
+            }
+            .buttonStyle(WorkbenchControlStyle(selected: true, tint: hypothesisAccent))
+            .keyboardShortcut(.return, modifiers: [])
+            .help("转换并返回（↩）")
+            .accessibilityIdentifier("native-hypothesis-return-convert")), .convert)
+        }
+        .font(.system(size: 12)).lineLimit(1)
+        .padding(.horizontal, 8).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(shape.fill(hypothesisAccent.opacity(attention ? 0.25 : 0.10)))
+        .overlay(shape.strokeBorder(hypothesisAccent, lineWidth: attention ? 2.5 : 1))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: attention)
+        .padding(.horizontal, 8).padding(.vertical, 1)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("native-hypothesis-return-question")
     }
 
     @ViewBuilder private var annotationStatus: some View {
-        if model.tool == .chain {
-            let strong = model.progress.current.chains.nextStrong
+        if model.interactionTool == .chain {
+            let strong = (model.inHeldHypothesis ? model.interactionFrame.page : model.progress.current).chains.nextStrong
             HStack(spacing: 4) {
                 ChainRelationGlyph(strong: strong).frame(width: 16, height: 10)
                 Text(strong ? "强链" : "弱链")
             }.fixedSize().foregroundColor(.secondary)
                 .accessibilityElement(children: .ignore).accessibilityLabel(model.nextChainTitle)
                 .accessibilityIdentifier("native-chain-mode-status").help(model.nextChainTitle)
-        } else if model.tool == .ink {
+        } else if model.tool == .ink && !model.inHeldHypothesis {
             HStack(spacing: 4) {
-                EraserStrokeGlyph(whole: model.wholeStroke).frame(width: 18, height: 14)
+                EraserStrokeGlyph(whole: model.wholeStroke).frame(width: 24, height: 14)
                 Text(model.eraserModeTitle)
             }.fixedSize().foregroundColor(.secondary)
                 .accessibilityElement(children: .ignore).accessibilityLabel(model.eraserModeTitle)
@@ -113,8 +227,7 @@ struct NativeBoardStatusBar: View {
         }
     }
 
-    private var details: some View {
-        let board = model.frozen?.page.board ?? model.progress.current.board
+    private func details(board: NativeBoardSnapshot, earned: Int?) -> some View {
         let given = board.fixed.filter { $0 }.count
         return VStack(alignment: .leading, spacing: 9) {
             Text("解题摘要").font(.headline)
@@ -123,6 +236,7 @@ struct NativeBoardStatusBar: View {
             detail("模式", status.mode)
             detail("原题难度", status.grade ?? "未评级")
             if let score = status.score { detail("原题评分", "\(score) 分") }
+            if let earned { detail("已得分", "\(earned) 分") }
             Divider()
             detail("给定", "\(given) 格")
             detail("已填", "\(status.filled - given) 格")
@@ -210,10 +324,10 @@ struct BoardStatusPalette: NSViewRepresentable {
                 }
                     .accessibilityLabel("交换主副色").accessibilityValue(model.lightPrimary ? "浅色为主" : "深色为主")
                     .accessibilityIdentifier("native-palette-swap")
-                    .disabled(model.tool != .color && model.tool != .ink)
+                    .disabled(model.inHeldHypothesis || (model.tool != .color && model.tool != .ink))
                     .help("交换主色和副色（X）")
                 ForEach(AnnotationPalette.names.indices, id: \.self) { group in
-                    let selected = model.color == group
+                    let selected = model.interactionColor == group
                     let pale = model.lightPrimary && (model.tool == .color || model.tool == .ink)
                     Button(action: { model.chooseColor(group) }) {
                         HStack(spacing: 0) {
@@ -225,19 +339,48 @@ struct BoardStatusPalette: NSViewRepresentable {
                         .frame(width: 24, height: 24).contentShape(Rectangle())
                     }
                     .buttonStyle(WorkbenchControlStyle(selected: selected))
+                    .disabled(model.heldReturnPending)
                     .accessibilityLabel("色组 " + AnnotationPalette.names[group])
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .accessibilityIdentifier("native-palette-\(group)")
                     .help(AnnotationPalette.names[group] + "，滚轮切换色组")
                 }
-                Menu {
-                    Button("清除此工具的批注") { model.clearAnnotations(all: false) }
-                    Button("清除全部批注") { model.clearAnnotations(all: true) }
-                } label: { Image(systemName: "ellipsis.circle") }
-                .menuStyle(BorderlessButtonMenuStyle())
-                .fixedSize().accessibilityLabel("批注操作").accessibilityIdentifier("native-annotation-actions")
-                .help("清理批注")
+                if !model.inHeldHypothesis {
+                    Menu {
+                        Button("清除此工具的批注") { model.clearAnnotations(all: false) }
+                        Button("清除全部批注") { model.clearAnnotations(all: true) }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(BorderlessButtonMenuStyle())
+                    .fixedSize().accessibilityLabel("批注操作").accessibilityIdentifier("native-annotation-actions")
+                    .help("清理批注")
+                }
             }.buttonStyle(.plain)
+        }
+    }
+}
+
+private enum HeldReturnFocusTarget: Hashable { case question, discard, convert }
+
+@available(macOS 12, *)
+private struct HeldReturnFocus<Content: View>: View {
+    let attention: Bool
+    let content: ((AnyView, HeldReturnFocusTarget) -> AnyView) -> Content
+    @AccessibilityFocusState private var readingQuestion: Bool
+    @FocusState private var button: HeldReturnFocusTarget?
+
+    var body: some View {
+        content { view, target in
+            switch target {
+            case .question: return AnyView(view.accessibilityFocused($readingQuestion))
+            case .discard, .convert: return AnyView(view.focused($button, equals: target))
+            }
+        }
+        .onAppear { button = .convert; readingQuestion = true }
+        .onChange(of: attention) { active in
+            if active {
+                if button == nil { button = .convert }
+                readingQuestion = true
+            }
         }
     }
 }

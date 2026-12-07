@@ -23,6 +23,7 @@ extension ReplayJavaCodec {
             guard f.previewPNG == nil, f.displayJSON == nil, f.notices.isEmpty,
                   f.branchPage == nil || f.branchPage == f.page,
                   f.page.ink == InkToolState(), f.page.chains == ChainToolState(),
+                  f.page.boxes.alsMarkMasks.allSatisfy({ $0 == 0 }),
                   !f.text.contains("\r"), f.text.utf8.count <= 4*1024*1024 else { throw ReplayJavaError.conversion }
             var lines = [String]()
             for mark in f.page.marks {

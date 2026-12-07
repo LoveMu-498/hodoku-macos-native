@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 /// All points are logical points, with the origin at the top left.
-struct BoardGeometry {
+struct BoardGeometry: Equatable {
     static let coordinateGutter: CGFloat = 20
     let bounds: CGRect
     let grid: CGRect
@@ -187,6 +187,21 @@ struct BoardDrag {
     var points: [CGPoint]
     let rectangle: Bool
     var radius: CGFloat
+    private(set) var previousEraserRadii: [(end: Int, radius: CGFloat)] = []
+
+    mutating func resizeEraser(to newRadius: CGFloat) {
+        guard radius != newRadius, !points.isEmpty else { return }
+        let end = points.count - 1
+        // Resizing twice at the same point can add only a disk to the swept area.
+        if previousEraserRadii.count >= 2,
+            previousEraserRadii[previousEraserRadii.count - 2].end == end {
+            let disk = previousEraserRadii.count - 1
+            previousEraserRadii[disk].radius = max(previousEraserRadii[disk].radius, radius)
+        } else {
+            previousEraserRadii.append((end, radius))
+        }
+        radius = newRadius
+    }
 
     var bounds: CGRect {
         guard let a = points.first, let b = points.last else { return .zero }
@@ -221,8 +236,14 @@ struct BoardHintGesture {
     private var usedWheel = false
     private var remainder = 0.0
     private var tailUntil = 0
+    private(set) var navigatorActive = false
+    private var navigatorIndex = -1
     var isKeyHeld: Bool { downAt != nil }
     var visible: Bool { available && !paused && index >= 0 && (kept || downAt != nil || releaseAt != nil) }
+    var previewIndex: Int? {
+        if navigatorActive, !isKeyHeld { return navigatorIndex >= 0 ? navigatorIndex : nil }
+        return visible ? index : nil
+    }
     var deadline: Int? { releaseAt.map { $0 + 301 } }
 
     init(referenceCount: Int = 0) { self.referenceCount = referenceCount }
@@ -289,19 +310,91 @@ struct BoardHintGesture {
             if downAt != nil && usedWheel { tailUntil = now + 350 }
             downAt = nil
             releaseAt = nil
+            navigatorActive = false
         }
+    }
+
+    mutating func setNavigatorActive(_ active: Bool) { navigatorActive = active }
+
+    mutating func browse(_ offset: Int) {
+        navigatorActive = true
+        navigatorIndex = max(-1, min(referenceCount - 1, navigatorIndex + offset))
+    }
+
+    mutating func toggleNavigatorHold() {
+        guard available, !isKeyHeld else { return }
+        if kept || releaseAt != nil {
+            kept = false
+            releaseAt = nil
+        } else {
+            navigatorIndex = max(0, navigatorIndex)
+            index = navigatorIndex
+            kept = true
+        }
+    }
+}
+
+enum CandidateFilterFamily: Equatable {
+    case digits, counts
+}
+
+enum CandidateFilterAction: Equatable {
+    case digit(UInt8, additive: Bool, invert: Bool = false)
+    case count(Int)
+    case prioritize(CandidateFilterFamily)
+}
+
+struct CandidateFilterState: Equatable {
+    var digits: UInt16
+    var counts: Set<Int>
+    var inverse: Bool
+    var preferred: CandidateFilterFamily
+
+    var primary: CandidateFilterFamily? {
+        if digits == 0 { return counts.isEmpty ? nil : .counts }
+        return counts.isEmpty ? .digits : preferred
+    }
+
+    func applying(_ action: CandidateFilterAction, preview: Bool = false) -> Self {
+        var next = self
+        switch action {
+        case .digit(let digit, let additive, let invert):
+            let bit = NativeBoardSnapshot.bit(digit)
+            let selected = digits & bit != 0
+            if !preview || !selected {
+                next.digits = additive ? digits ^ bit : (selected ? 0 : bit)
+            }
+            if invert { next.inverse.toggle() }
+            next.preferred = .digits
+        case .count(let count):
+            let inserted = next.counts.insert(count).inserted
+            if !preview && !inserted { next.counts.remove(count) }
+            next.preferred = .counts
+        case .prioritize(let family):
+            next.preferred = family
+        }
+        next.preferred = next.primary ?? .digits
+        return next
     }
 }
 
 struct CandidateFilterHighlight {
     var digitCell = false
     var digitMarks: UInt16 = 0
+    var digitUnderline = false
     var count: Int?
+    var countDots = false
     var countMarks: UInt16 = 0
     var inverseCell = false
 
-    var cell: Bool { inverseCell || digitCell || (count != nil && countMarks == 0) }
+    var countCell: Int? { countDots || countMarks != 0 ? nil : count }
+    var cell: Bool { inverseCell || digitCell || countCell != nil }
     var digits: UInt16 { digitMarks | countMarks }
+}
+
+struct InkPreviewStartMarker: Equatable {
+    let digit: Int
+    let group: Int
 }
 
 struct BoardFrame: Equatable {
@@ -321,23 +414,58 @@ struct BoardFrame: Equatable {
     var digitFilter: UInt16 = 0
     var countFilters: Set<Int> = []
     var inverseFilter = false
+    var filterPriority: CandidateFilterFamily = .digits
+    var filterPreviewing = false
     var filterAnyDigit = false
     var onlySmallFilters = false
     var highlightingGivens = false
     var reviewBoard: NativeBoardSnapshot?
     var previewTool: BoardTool?
+    var hypothesisPalaceGroup: Int?
+    var heldReturnPreview: HeldReturnPreview?
     var activeTool: BoardTool = .play
     var erasing = false
     var palette = 0
     var chainRelations: [ChainToolNode: Int] = [:]
+    var inkChainTargets: Set<[Int]> = []
+    var invalidChainRelations: Set<ChainToolRelation> = []
     var preciseEndpoint: Int?
     var chainSinglePreview = false
     var later: Set<AnnotationObject> = []
     var erasedInk: InkToolState?
     var inkProjection: InkPreviewProjection?
+    var editableInkPreview = false
+    var inkPreviewAmount: CGFloat = 1
+    var fadingInkProjection: InkPreviewProjection?
     var inkSources: [InkStroke] = []
+    var inkStartMergePreview: [Int] = []
+    var boxBaseAtoms: Set<Int> = []
+    var boxStartPreview: BoxStartExtraction?
     var answerDiagram: BoardAnswerDiagram?
+    var hintIllustration: BoardAnswerDiagram?
     var housePreview: BoardHouse?
+
+    func hidesInkCandidate(_ atom: Int) -> Bool {
+        guard let projection = inkProjection else { return false }
+        return projection.fills[atom / 10] != nil || (!editableInkPreview && projection.removed.contains(atom))
+    }
+
+    var inkStartMarkers: [Int: [InkPreviewStartMarker]] {
+        guard let fills = inkProjection?.fills, !fills.isEmpty else { return [:] }
+        let starts = page.ink.strokes.compactMap { mark -> (cell: Int, digit: Int, group: Int)? in
+            guard mark.kind == .circle, mark.start, let cell = mark.cell, let digit = mark.digit,
+                  fills[cell] != nil, page.board.values[cell] == 0,
+                  (page.board.candidates[cell] | page.board.userCandidates[cell]) & NativeBoardSnapshot.bit(UInt8(digit)) != 0
+            else { return nil }
+            return (cell, digit, mark.group)
+        }
+        return Dictionary(grouping: starts, by: \.cell).mapValues { marks in
+            Dictionary(grouping: marks, by: \.digit).map { digit, sources in
+                let group = sources.map(\.group).filter { $0 != palette }.min() ?? palette
+                return InkPreviewStartMarker(digit: digit, group: group)
+            }.sorted { $0.digit < $1.digit }
+        }
+    }
 
     func displayedMask(at cell: Int, on board: NativeBoardSnapshot) -> UInt16 {
         guard board.values[cell] == 0 else { return 0 }
@@ -347,11 +475,13 @@ struct BoardFrame: Equatable {
 
     func filterHighlights(at cell: Int) -> CandidateFilterHighlight {
         guard digitFilter != 0 || !countFilters.isEmpty else { return .init() }
+        let digitsPrimary = countFilters.isEmpty || (digitFilter != 0 && filterPriority == .digits)
         let board = page.board
         if board.values[cell] != 0 {
             let hit = digitFilter & NativeBoardSnapshot.bit(board.values[cell]) != 0
-            return CandidateFilterHighlight(digitCell: !inverseFilter && highlightingGivens && hit,
-                                            inverseCell: inverseFilter)
+            let marked = !inverseFilter && highlightingGivens && hit
+            return CandidateFilterHighlight(digitCell: marked && digitsPrimary,
+                                            digitUnderline: marked && !digitsPrimary, inverseCell: inverseFilter)
         }
         let mask = showCandidates ? board.candidates[cell] : board.userCandidates[cell]
         let selected = mask & digitFilter
@@ -360,9 +490,10 @@ struct BoardFrame: Equatable {
         let countMatch = countFilters.contains(count)
         if inverseFilter { return CandidateFilterHighlight(inverseCell: !valueMatch && !countMatch) }
         return CandidateFilterHighlight(
-            digitCell: valueMatch && !onlySmallFilters,
-            digitMarks: valueMatch && (onlySmallFilters || countMatch) ? selected : 0,
+            digitCell: valueMatch && digitsPrimary && !onlySmallFilters,
+            digitMarks: valueMatch && (onlySmallFilters || !digitsPrimary) ? selected : 0,
             count: countMatch ? count : nil,
+            countDots: countMatch && digitsPrimary && !onlySmallFilters,
             countMarks: countMatch && onlySmallFilters ? mask : 0
         )
     }
@@ -373,14 +504,27 @@ struct BoardFrame: Equatable {
         ]
         if digitFilter != 0 { parts.append("筛选数字 " + (1...9).filter { digitFilter & NativeBoardSnapshot.bit(UInt8($0)) != 0 }.map(String.init).joined(separator: "、")) }
         if !countFilters.isEmpty { parts.append("候选数个数 " + countFilters.sorted().map(String.init).joined(separator: "、")) }
+        if filterPreviewing, digitFilter != 0 || !countFilters.isEmpty {
+            let title = filterPriority == .digits ? "数字优先" : "多值格优先"
+            parts.append("筛选预览 " + title)
+        }
         if reviewBoard != nil { parts.append("回看上一步") }
         if activeTool != .play { parts.append("色组 " + AnnotationPalette.names[palette]) }
+        if let pending = heldReturnPreview { parts.append(pending.title + " " + pending.detail) }
         if !page.ink.strokes.isEmpty { parts.append("涂鸦 \(page.ink.strokes.count) 笔") }
+        if let projection = inkProjection, !projection.alternativeStarts.isEmpty {
+            parts.append("预览起点 " + InkStartMerge.label(projection.alternativeStarts.sorted()))
+        }
+        for (cell, markers) in inkStartMarkers.sorted(by: { $0.key < $1.key }) {
+            let digits = markers.map { String($0.digit) }.joined(separator: "、")
+            parts.append(NativeHintReference.cell(cell).label + " 起点 " + digits)
+        }
         if !page.boxes.footprint.isEmpty { parts.append("选框 \(page.boxes.footprint.count) 格") }
         if let selected = selected { parts.append("第 \(selected / 9 + 1) 行第 \(selected % 9 + 1) 列") }
         if let housePreview = housePreview { parts.append("区域预览 \(housePreview.label)") }
         if let diagram = answerDiagram {
             parts.append("答案预览")
+            if let groups = diagram.alsSummary { parts.append(groups) }
             let cuts = diagram.candidates.filter { $0.value == .deletion || $0.value == .cannibalistic }.keys.sorted()
             if !cuts.isEmpty {
                 let targets = cuts.map { NativeHintReference.cell($0 / 10).label + " 的 " + String($0 % 10) }

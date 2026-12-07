@@ -33,6 +33,45 @@ final class InkUniqueness {
         return solution != nil
     }
 
+    /// Checks the player's entire proposed exception set. The solution from the
+    /// givens only certifies the input position; the BUG proof uses unit counts.
+    static func verifiesBUG(_ atoms: Set<Int>, on board: NativeBoardSnapshot,
+                            uniqueSolution: [UInt8]?) -> Bool {
+        guard !atoms.isEmpty, supportsPosition(board, uniqueSolution: uniqueSolution) else { return false }
+        var remaining = board.candidates
+        for atom in atoms {
+            let cell = atom / 10, digit = atom % 10
+            guard (0..<81).contains(cell), (1...9).contains(digit) else { return false }
+            let bit = NativeBoardSnapshot.bit(UInt8(digit))
+            guard board.values[cell] == 0, remaining[cell] & bit != 0 else { return false }
+            remaining[cell] &= ~bit
+        }
+        for cell in board.values.indices where board.values[cell] == 0 {
+            guard remaining[cell].nonzeroBitCount == 2 else { return false }
+        }
+        for index in 0..<27 {
+            let house = NativeHintReference.house(index).cells
+            for digit: UInt8 in 1...9 where !house.contains(where: { board.values[$0] == digit }) {
+                let bit = NativeBoardSnapshot.bit(digit)
+                guard house.filter({ remaining[$0] & bit != 0 }).count == 2 else { return false }
+            }
+        }
+        return true
+    }
+
+    static func supportsPosition(_ board: NativeBoardSnapshot, uniqueSolution: [UInt8]?) -> Bool {
+        guard let solution = uniqueSolution, solution.count == 81 else { return false }
+        for cell in board.values.indices {
+            let digit = solution[cell]
+            guard (1...9).contains(digit) else { return false }
+            if board.values[cell] == 0 {
+                guard board.candidates[cell] & NativeBoardSnapshot.bit(digit) != 0,
+                      board.candidates[cell] & ~board.legalMask(at: cell) == 0 else { return false }
+            } else if board.values[cell] != digit { return false }
+        }
+        return true
+    }
+
     func request(for board: NativeBoardSnapshot, ready: @escaping () -> Void) {
         let values = zip(board.values, board.fixed).map { $1 ? $0 : 0 }
         if givens == values { return }

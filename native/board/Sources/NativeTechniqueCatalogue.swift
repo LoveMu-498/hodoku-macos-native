@@ -101,6 +101,13 @@ struct CurrentReasoningInput: Equatable {
 /// Catalogue ordinals are assigned before filtering or ranking. Equal proofs may
 /// be returned more than once, so a step's value cannot identify its ordinal.
 struct NativeTechniqueInstance {
+    struct ID: Equatable {
+        let catalogue: UUID
+        let technique: NativeHintTechnique
+        let number: Int
+    }
+
+    var id: ID { ID(catalogue: sourceID, technique: step.technique, number: number) }
     let sourceID: UUID
     let number: Int
     let total: Int
@@ -173,8 +180,16 @@ struct NativeTechniqueInstance {
 
 struct NativeTechniqueRelation {
     let kind: NativeHintMatchInput.Kind
-    let source: String
     let matching: Bool
+    let digits: UInt16
+
+    var source: String {
+        switch kind {
+        case .boxes: return "选框"
+        case .chain: return "自由链"
+        case .digits: return "数字 " + NativeBoardStatus.digits(digits)
+        }
+    }
 
     var label: String { (matching ? "匹配 " : "相关 ") + source }
 }
@@ -205,6 +220,7 @@ final class NativeTechniqueCatalogue {
     private(set) var preferredOrder = [NativeHintTechnique]()
     private(set) var error: String?
     private(set) var pending = false
+    private(set) var boardChanged = false
     var previewCells: [Int]?
     var source: NativeBoardSnapshot? { context?.board }
 
@@ -335,20 +351,21 @@ final class NativeTechniqueCatalogue {
     func relations(for steps: [NativeHintStep], input: CurrentReasoningInput,
                    currentScopes: [NativeHintMatchInput]) -> [NativeTechniqueRelation] {
         guard scope == nil, !steps.isEmpty else { return [] }
-        let sources: [(NativeHintMatchInput.Kind, String, Bool)] = [
-            (.boxes, "选框", !input.boxes.isEmpty),
-            (.chain, "自由链", !input.chains.paths.isEmpty),
-            (.digits, "数字 " + NativeBoardStatus.digits(input.digits), input.digits != 0)
+        let sources: [(NativeHintMatchInput.Kind, Bool)] = [
+            (.boxes, !input.boxes.isEmpty),
+            (.chain, !input.chains.paths.isEmpty),
+            (.digits, input.digits != 0)
         ]
-        return sources.compactMap { kind, label, present in
+        return sources.compactMap { kind, present in
             guard present else { return nil }
+            let digits = kind == .digits ? input.digits : 0
             let strict = currentScopes.first { $0.kind == kind }
             if let strict, let index = scopes.firstIndex(of: strict), matched.indices.contains(index),
                steps.contains(where: matched[index].contains) {
-                return NativeTechniqueRelation(kind: kind, source: label, matching: true)
+                return NativeTechniqueRelation(kind: kind, matching: true, digits: digits)
             }
             if steps.contains(where: { input.overlaps($0, kind: kind) }) {
-                return NativeTechniqueRelation(kind: kind, source: label, matching: false)
+                return NativeTechniqueRelation(kind: kind, matching: false, digits: digits)
             }
             return nil
         }
@@ -375,6 +392,16 @@ final class NativeTechniqueCatalogue {
 
     func discardCachedBoard() { cachedBoard = nil }
 
+    func invalidateForBoardChange() {
+        discardCachedBoard()
+        guard let context, !boardChanged else { return }
+        let scope = self.scope
+        clear()
+        self.context = context
+        self.scope = scope
+        boardChanged = true
+    }
+
     func clear() {
         operation?.cancel()
         operation = nil
@@ -386,6 +413,7 @@ final class NativeTechniqueCatalogue {
         matched.removeAll()
         preferredOrder.removeAll()
         pending = false
+        boardChanged = false
         previewCells = nil
         error = nil
         instances.removeAll()

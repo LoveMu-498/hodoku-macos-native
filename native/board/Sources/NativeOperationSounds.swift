@@ -6,6 +6,15 @@ enum NativeOperationSound: String, CaseIterable {
     case copy = "Tink", paste = "Pop", unavailable = "Purr", failure = "Basso", noResults = "Ping"
     case clear = "Funk", edit = "Bottle", eraseInk = "Blow", eraseInkBatch
     case save = "Glass", share = "Mail Sent"
+    case openTechniques
+    case combo = "Morse", comboStrong = "Hero"
+
+    var isPlayCue: Bool {
+        switch self {
+        case .clear, .edit, .eraseInk, .eraseInkBatch, .unavailable, .combo, .comboStrong: return true
+        default: return false
+        }
+    }
 
     var volume: Float {
         switch self {
@@ -13,12 +22,14 @@ enum NativeOperationSound: String, CaseIterable {
         case .paste: return 0.52
         case .unavailable: return 0.53
         case .failure: return 0.64
-        case .noResults: return 0.23
+        case .noResults, .openTechniques: return 0.23
         case .clear, .edit: return 0.32
         case .eraseInk: return 0.24
         case .eraseInkBatch: return 0.36
         case .save: return 0.28
         case .share: return 0.32
+        case .combo: return 0.48
+        case .comboStrong: return 0.58
         }
     }
 
@@ -28,11 +39,16 @@ enum NativeOperationSound: String, CaseIterable {
             if FileManager.default.isReadableFile(atPath: sent.path) { return sent }
             return URL(fileURLWithPath: "/System/Library/Sounds/Morse.aiff")
         }
-        let name = self == .eraseInkBatch ? Self.eraseInk.rawValue : rawValue
+        let name: String
+        switch self {
+        case .eraseInkBatch: name = Self.eraseInk.rawValue
+        case .openTechniques: name = Self.copy.rawValue
+        default: name = rawValue
+        }
         return URL(fileURLWithPath: "/System/Library/Sounds/\(name).aiff")
     }
 
-    var followupDelay: TimeInterval? { self == .eraseInkBatch ? 0.20 : nil }
+    var playbackRate: Float { self == .eraseInkBatch ? 0.8 : 1 }
 }
 
 /// File I/O, decoder setup and audio output are owned by the serial playback queue.
@@ -41,7 +57,7 @@ final class NativeOperationSounds {
     private var samples: [NativeOperationSound: AVAudioPlayer] = [:]
     private var lastPlayed: [NativeOperationSound: TimeInterval] = [:]
     private var playing: AVAudioPlayer?
-    private var followup: DispatchWorkItem?
+    private var pendingFallback: DispatchWorkItem?
     private var prepared = false
 
     func prepare() {
@@ -61,6 +77,11 @@ final class NativeOperationSounds {
         if let sound = samples[kind] { return sound }
         guard let sound = try? AVAudioPlayer(contentsOf: kind.fileURL) else { return nil }
         sound.volume = kind.volume
+        let rate = kind.playbackRate
+        if rate != 1 {
+            sound.enableRate = true
+            sound.rate = rate
+        }
         samples[kind] = sound
         return sound
     }
@@ -70,18 +91,10 @@ final class NativeOperationSounds {
         lastPlayed[kind] = now
         if let sound = sample(kind) {
             start(sound)
-            if let delay = kind.followupDelay, playing != nil {
-                let next = DispatchWorkItem { [weak self, weak sound] in
-                    guard let sound else { return }
-                    self?.start(sound)
-                }
-                followup = next
-                queue.asyncAfter(deadline: .now() + delay, execute: next)
-            }
         } else if kind == .unavailable || kind == .failure {
             stopPlaying()
             let alert = DispatchWorkItem { NSSound.beep() }
-            followup = alert
+            pendingFallback = alert
             DispatchQueue.main.async(execute: alert)
         }
     }
@@ -97,8 +110,8 @@ final class NativeOperationSounds {
     }
 
     private func stopPlaying() {
-        followup?.cancel()
-        followup = nil
+        pendingFallback?.cancel()
+        pendingFallback = nil
         playing?.stop()
         playing = nil
     }
@@ -118,10 +131,4 @@ extension NativeBoardModel {
         }
         playOperationSound(.copy)
     }
-}
-
-struct BoardPointerFeedback {
-    let button: BoardButton
-    let isDouble: Bool
-    let isDrag: Bool
 }

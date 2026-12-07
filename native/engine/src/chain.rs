@@ -133,6 +133,7 @@ pub struct Analysis {
     pub proofs: Vec<(u16, Vec<usize>)>,
     pub truths: Vec<u16>,
     pub falses: Vec<u16>,
+    pub invalid_edges: Vec<usize>,
 }
 
 pub(crate) fn analyze(
@@ -167,7 +168,7 @@ pub(crate) fn analyze(
         };
     }
     let mut sources = Sources::new(board);
-    let mut assumed = false;
+    let mut invalid_edges = Vec::new();
     let mut base = vec![Vec::new(); 2 * (n + 1)];
     for (i, &edge) in edges.iter().enumerate() {
         let next = (i + 1) % n;
@@ -177,11 +178,15 @@ pub(crate) fn analyze(
         } else {
             weak(a, b)
         };
-        assumed |= !valid;
+        if !valid {
+            invalid_edges.push(i);
+        }
         connect(&mut base, i, next, edge == 1);
     }
+    let assumed = !invalid_edges.is_empty();
     let mut result = Analysis {
         status: if assumed { 1 } else { 2 },
+        invalid_edges,
         ..Default::default()
     };
     for (c, &mask) in board.masks.iter().enumerate() {

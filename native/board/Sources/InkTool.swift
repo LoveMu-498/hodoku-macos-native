@@ -37,6 +37,7 @@ struct InkStroke: Codable, Equatable {
     var ownsProof: Bool?
     var outlineSources: Set<Int> = []
     var light: Bool?
+    var hypothesisDerived: Bool?
 
     func paths(_ g: BoardGeometry) -> [[CGPoint]] {
         if kind == .line { return [points.map(g.project)] }
@@ -82,6 +83,8 @@ struct InkStroke: Codable, Equatable {
 
 struct InkToolState: Equatable, Codable {
     var strokes: [InkStroke] = []
+    // Per group, deductions through this sequence predate the current assumption.
+    var priorHypothesisSequences: [Int: Int]?
     var consumedGroups: Set<Int> = []
     var proofs: [Int: [InkStroke]] = [:]
     @discardableResult
@@ -95,6 +98,7 @@ struct InkToolState: Equatable, Codable {
     }
 
     func validate() throws {
+        guard (priorHypothesisSequences ?? [:]).allSatisfy({ (0..<6).contains($0.key) && (1..<Int.max).contains($0.value) }) else { throw BoardFileError.invalid }
         guard consumedGroups.isSubset(of: Set(0..<6)) else { throw BoardFileError.invalid }
         guard Set(proofs.keys).isSubset(of: Set(0..<6)) else { throw BoardFileError.invalid }
         for s in strokes + proofs.values.flatMap({ $0 }) {
@@ -125,6 +129,7 @@ struct InkToolState: Equatable, Codable {
     ) -> (kept: Self, removed: Self) {
         var kept = Self()
         var removed = Self()
+        kept.priorHypothesisSequences = priorHypothesisSequences
         kept.consumedGroups = consumedGroups
         kept.proofs = proofs
         let eraser = InkEraser(drag)
@@ -216,11 +221,13 @@ private struct InkEraser {
 
     private struct Batch {
         let points: ArraySlice<CGPoint>
+        let radius: CGFloat
         let bounds: CGRect
         let strips: [Strip]
 
-        init(_ points: ArraySlice<CGPoint>) {
+        init(_ points: ArraySlice<CGPoint>, radius: CGFloat) {
             self.points = points
+            self.radius = radius
             var left = points.first!.x, right = left
             var top = points.first!.y, bottom = top
             for p in points {
@@ -235,20 +242,26 @@ private struct InkEraser {
     }
 
     private let rectangle: CGRect?
-    private let radius: CGFloat
     private let batches: [Batch]
 
     init(_ drag: BoardDrag) {
         rectangle = drag.rectangle ? drag.bounds : nil
-        radius = drag.radius
-        if drag.rectangle || drag.points.isEmpty {
-            batches = []
-        } else {
-            // Neighboring batches share an endpoint, so no connecting strip is lost.
-            batches = stride(from: 0, to: max(1, drag.points.count - 1), by: 16).map { i in
-                Batch(drag.points[i...min(i + 16, drag.points.count - 1)])
+        var batches: [Batch] = []
+        if !drag.rectangle && !drag.points.isEmpty {
+            var start = 0
+            func appendBatches(through end: Int, radius: CGFloat) {
+                // At a resize the old sweep and new sweep both include the pointer.
+                for i in stride(from: start, to: max(start + 1, end), by: 16) {
+                    batches.append(Batch(drag.points[i...min(i + 16, end)], radius: radius))
+                }
+                start = end
             }
+            for (end, radius) in drag.previousEraserRadii {
+                appendBatches(through: end, radius: radius)
+            }
+            appendBatches(through: drag.points.count - 1, radius: drag.radius)
         }
+        self.batches = batches
     }
 
     // Intersect a segment with the union of the swept brush capsules. Rectangle
@@ -288,8 +301,9 @@ private struct InkEraser {
             box(a.x, a.y, dx, dy, r.insetBy(dx: 0, dy: -padding))
             for x in [r.minX, r.maxX] { for y in [r.minY, r.maxY] { circle(CGPoint(x: x, y: y), padding) } }
         } else {
-            let r = radius + padding
-            for batch in batches where overlaps(batch.bounds, padding: r) {
+            for batch in batches {
+                let r = batch.radius + padding
+                guard overlaps(batch.bounds, padding: r) else { continue }
                 for p in batch.points { circle(p, r) }
                 for strip in batch.strips {
                     let ux = strip.ux, uy = strip.uy

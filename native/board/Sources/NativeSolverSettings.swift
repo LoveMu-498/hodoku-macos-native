@@ -159,6 +159,21 @@ enum NativeSolverSection: String {
         default: return true
         }
     }
+
+    var orderKey: WritableKeyPath<NativeSolverConfig.Rule, Int>? {
+        switch self {
+        case .solver: return \.index
+        case .progress: return \.progressIndex
+        default: return nil
+        }
+    }
+
+    func orderedRules(in config: NativeSolverConfig) -> [Int] {
+        let key = orderKey ?? \.index
+        return config.rules.indices.filter { includes(config.rules[$0]) }.sorted {
+            (config.rules[$0][keyPath: key], $0) < (config.rules[$1][keyPath: key], $1)
+        }
+    }
     var optionGroups: [(String, [SolverOption])] {
         switch self { case .allSteps: return SolverOption.allGroups; case .steps: return SolverOption.groups; default: return [] }
     }
@@ -211,6 +226,36 @@ extension NativeWorkspacePreferences {
 }
 
 extension NativeSolverConfig {
+    mutating func moveTechniques(_ sources: [String], before destination: String?, in section: NativeSolverSection) {
+        guard let key = section.orderKey else { return }
+        let ordered = section.orderedRules(in: self)
+        let ids = ordered.map { rules[$0].kind }
+        let moving = Set(sources)
+        guard !moving.isEmpty, Set(ids).count == ids.count, moving.isSubset(of: Set(ids)) else { return }
+        let moved = ordered.filter { moving.contains(rules[$0].kind) }
+        var reordered = ordered.filter { !moving.contains(rules[$0].kind) }
+        let insertion: Int
+        if let destination {
+            guard let index = reordered.firstIndex(where: { rules[$0].kind == destination }) else { return }
+            insertion = index
+        } else {
+            insertion = reordered.endIndex
+        }
+        reordered.insert(contentsOf: moved, at: insertion)
+        guard reordered != ordered else { return }
+
+        // Imported settings may use tied ranks. Make the resulting order explicit
+        // while preserving existing rank slots whenever they are already distinct.
+        let ranks = ordered.map { rules[$0][keyPath: key] }
+        let limit = Int(Int32.max)
+        var previous = -1
+        for (position, (ruleIndex, oldRank)) in zip(reordered, ranks).enumerated() {
+            let rank = min(max(oldRank, previous + 1), limit - (reordered.count - 1 - position))
+            rules[ruleIndex][keyPath: key] = rank
+            previous = rank
+        }
+    }
+
     mutating func progressPreset(level: Int?) {
         for i in rules.indices where NativeSolverSection.progress.includes(rules[i]) {
             rules[i].progressEnabled = level.map { rules[i].enabled && rules[i].level <= $0 } ?? false

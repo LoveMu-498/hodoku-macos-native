@@ -2,6 +2,9 @@
 "%lld 个空格，%lld 种候选" = "%lld empty cells, %lld candidate digits";
 "%lld 个给定数" = "%lld clues";
 "%lld 分" = "%lld points";
+"已得 %lld 分" = "%lld earned";
+"已得分" = "Earned score";
+"按当前盘面已完成的参考解题步骤计分。" = "Points for reference solution steps completed on the current board.";
 "%lld 项" = "%lld items";
 "Franken 鱼" = "Franken Fish";
 "HoDoKu 库格式…" = "HoDoKu Library Format…";
@@ -17,6 +20,8 @@
 "七阶鱼（Leviathan）" = "Leviathan";
 "上一帧" = "Previous frame";
 "上一档" = "Previous stage";
+"上一步" = "Previous";
+"下一步" = "Next";
 "上个操作" = "Previous action";
 "上移" = "Move up";
 "下一帧" = "Next frame";
@@ -218,6 +223,9 @@
 "强制链（Forcing Chain）" = "Forcing Chain";
 "当前图案" = "Current pattern";
 "当前思路" = "Current reasoning";
+"筛选 1 或 2 个数字，或使用选框、自由链。" = "Filter by one or two digits, or use a box selection or free chain.";
+"补全有效的自由链后再查找。" = "Complete a valid free chain to search.";
+"选框内至少需要一个空格。" = "Include at least one empty cell in the box selection.";
 "当前支持的技巧无法继续。" = "No further step is available.";
 "录题时删除后移到下一格" = "Advance after deleting a clue during entry";
 "彩色数独" = "ColorKu";
@@ -411,6 +419,10 @@
 "语言" = "Language";
 "调整" = "Adjust";
 "起点" = "Start point";
+"预览中，%d 个起点至少一个为真" = "Previewing %d start points with at least one true";
+"采纳起点" = "Adopt start points";
+"查看 %d 项起点合并" = "View %d start merges";
+"标记起点（G）\n绿色外框标出起点。同一色组的起点共同构成一个假设。\n圈出的起点至少有一个为真。\n叉出的起点全部为假。" = "Mark start points (G)\nA green outline marks a start point. The starts in each color group form one assumption.\nAt least one circled start point is true.\nAll crossed-out start points are false.";
 "跟随系统" = "System default";
 "近锁定集" = "Almost Locked Sets";
 "近锁定集与矩形" = "Almost Locked Sets & Rectangles";
@@ -539,6 +551,7 @@
 "将打开仅含给定数的新作答。当前作答会保存在回放库。" = "This starts a separate attempt with only the givens. Your current attempt is kept in the replay library.";
 "修改给定数" = "Edit Givens";
 "M 填数　T 标色　P 涂鸦　L 自由链　S 选框" = "M Enter values   T Color   P Draw   L Link   S Box";
+"涂鸦时按 W 切换局部擦除和整笔擦除" = "In Draw mode, press W to toggle partial or whole-stroke erasing.";
 "⌥F12 开始提示　⌘F12 继续提示　F12 完整提示" = "⌥F12 Start hint   ⌘F12 Continue hint   F12 Full hint";
 "⌥⌘F12 选择技巧　⇧F12 当前思路" = "⌥⌘F12 Choose technique   ⇧F12 Current reasoning";
 "H 预览提示　Q 查看上一步　F11 填入全部单数" = "H Preview hint   Q Previous move   F11 Fill all singles";
@@ -550,6 +563,7 @@
 "给定数不能修改。" = "Given values cannot be edited.";
 "这里没有可填入的候选数。" = "There is no candidate to enter here.";
 "当前盘面没有这个候选数。" = "This candidate is not on the current board.";
+"链边尚未在当前盘面证实，仅可预览或转录。" = "This board does not establish every link. You can preview or transcribe the conclusion.";
 "预览答案" = "Preview Answer";
 "查看完整依据和待应用的结论" = "See the full reasoning and the pending changes";
 "未找到匹配的解题步骤。可更换筛选，或按 ⌥F12 查找全盘。" = "No matching step. Change the filter or press ⌥F12 to search the whole board.";
@@ -608,13 +622,14 @@
 "当前技巧无法继续推演。" = "No further step with the current techniques.";
 "计算超时，已列出找到的步骤。" = "Time limit reached. Steps found so far are shown.";
 "完成" = "Done";
-"更改即时保存" = "Changes are saved immediately";
+"设置已保存" = "Settings saved";
 "请选择 .hodoku-settings 设置文件。" = "Choose a .hodoku-settings file.";
 "正在查找步骤…" = "Finding a step…";
 
 "` 分析或下一档　⇧` 上一档　⌥` 重新匹配" = "` Analyze or next stage   ⇧` Previous stage   ⌥` Match again";
 "Tab 当前思路　⌥⌘F12 选择技巧" = "Tab Current reasoning   ⌥⌘F12 Choose technique";
-"回车 应用预览。填数时可填单数或切换筛选候选。" = "Return applies the preview, fills a single, or toggles the filtered candidate.";
+"回车 预览框选、自由链和涂鸦结论，再按一次应用。填数时可直填单数或切换筛选候选。" = "Return previews boxed, free-chain, or doodle conclusions. Press it again to apply. In Play, it can fill a single or toggle the filtered candidate.";
+"这个结论只改涂鸦起点。按反引号键可采纳。" = "This conclusion changes only doodle starts. Press the grave accent key to adopt it.";
 "查看提示" = "View hint";
 "快捷键与进展" = "Shortcuts and progress";
 "预览实例" = "Preview instance";
@@ -627,4 +642,63 @@
 "解题" = "Solve";
 "分析当前线索" = "Analyze Current Clues";
 "分享棋盘…" = "Share Board…";
-"Tab 当前思路　⇧⌘O 解题路径　⇧⌘A 选择技巧" = "Tab Current Reasoning   ⇧⌘O Solution Path   ⇧⌘A Choose Technique";
+"Tab 按当前线索查找，无线索时打开「选择技巧」" = "Tab searches using your clues, or opens Choose Technique if there are none";
+"⇧⌘O 解题路径　⇧⌘A 选择技巧" = "⇧⌘O Solution Path   ⇧⌘A Choose Technique";
+"技巧列表中的 ⌘1–9 定位到第 1–9 个技巧" = "⌘1–9 selects one of the first nine techniques in the list";
+"已打开整盘技巧列表" = "Opened techniques for the whole board";
+"拖动调整顺序" = "Drag to reorder";
+"启用此技巧" = "Enable this technique";
+"停用此技巧" = "Disable this technique";
+"已启用" = "Enabled";
+"已停用" = "Disabled";
+
+"纯净模式" = "Quiet Play";
+"开启时关闭作答粒子、数字滚动、连击提示、作答音效和触感。关闭时恢复这些反馈，声音仍由操作音效开关控制。" = "Turns off play particles, rolling numbers, combo indicators, play sounds and haptics. Turn it off to restore feedback. The action sounds switch still controls sound.";
+"连击 ×%lld" = "Streak ×%lld";
+"高阶技巧" = "Advanced technique";
+"预览提示引用" = "Preview hint references";
+"滚动浏览本档引用。点按保持或取消保持。" = "Scroll through this stage’s references. Click to keep or release the highlight.";
+"步骤说明" = "Step explanation";
+
+"多值格" = "Value counts";
+"筛选预览" = "Filter preview";
+
+"假设预览" = "Hypothesis preview";
+"请先在当前色组标记有效的假设起点。" = "Mark a valid starting assumption in the current color group first.";
+"此候选无法加入当前假设起点。" = "This candidate cannot be added to the current starting assumption.";
+"当前假设下没有可新增的已验证结论。" = "No new verified conclusions follow under this assumption.";
+"已将结论记入%@色组" = "Conclusions recorded in the %@ group";
+
+"转换" = "Convert";
+"转换（⇧↩）" = "Convert (⇧↩)";
+"放弃返回" = "Discard and return";
+"转换并返回" = "Convert and return";
+"放弃返回（Esc）" = "Discard and return (Esc)";
+"转换并返回（↩）" = "Convert and return (↩)";
+"涂鸦 %@ 组假设" = "Doodle group %@ assumption";
+"当前链假设" = "Current chain assumption";
+"尚未标记起点" = "No start marked";
+"请先在当前涂鸦色组标记有效的假设起点。" = "Mark a valid assumption in the current ink group first.";
+"先借用涂鸦，为当前链标记起点。" = "Borrow Ink to mark a starting assumption for this chain.";
+"%@ 为真" = "%@ is true";
+"%@ 至少一真" = "At least one of %@ is true";
+"%@ 为假" = "%@ false";
+"%lld 个叉" = "%lld marked false";
+"%lld 个圈" = "%lld marked true";
+"%@和%@" = "%@ and %@";
+"将 %@ 交回涂鸦 %@ 组？" = "Return %1$@ to Doodle group %2$@?";
+"留为当前链的条件？" = "Keep this condition on the current chain?";
+"请在底栏选择" = "Choose an action in the bottom bar";
+"将 %@ 接回当前链尾？" = "Attach %@ to this chain?";
+"确认此步" = "Confirm this step";
+"替换当前色组起点" = "Replace starts in this group";
+"请先双击标出矩形的两个基础数" = "Double-click the two base digits of the rectangle first";
+"所标候选未通过起点验证" = "The selected candidates did not verify as starts";
+"已更新候选标记" = "Candidate marks updated";
+"目标色组已有起点，请选择其他色组或替换起点" = "Choose another group or replace the existing starts";
+"已记入%@组起点" = "Recorded as starts in group %@";
+"推理预览" = "Preview reasoning";
+"推理中" = "Checking reasoning";
+"仅可预览" = "Preview only";
+"确认转录" = "Confirm transcription";
+"查看当前推导的结论或与线索匹配的技巧。" = "Preview your deductions or a technique matching the selected clues.";

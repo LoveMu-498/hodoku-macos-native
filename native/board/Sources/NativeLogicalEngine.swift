@@ -365,108 +365,83 @@ extension NativeLogicalStep {
     return result
   }
 
-  func stages(_ board: NativeBoardSnapshot) -> [NativeHintStage] {
-    if let stages = basicAnswerStages(on: board) { return stages }
-    var stages = [NativeHintStage]()
+  func stages(_ board: NativeBoardSnapshot, chainAnchor: Set<Int> = []) -> [NativeHintStage] {
+    if chainAnchor.isEmpty, let stages = basicAnswerStages(on: board) { return stages }
+    let family = hiddenSubsetStages(on: board) ?? fishStages(on: board) ?? alsStages(on: board)
+      ?? sueDeCoqStages() ?? coloringStages(on: board)
+    let name = NativeHintTechnique(key: kind).name
+    let positions = indices.map { NativeHintReference.cell($0, digits: board.candidates[$0] & mask) }
+    var stages = family ?? []
     func add(_ title: String, _ refs: [NativeHintReference]) {
       if !refs.isEmpty {
-        stages.append(
-          .init(title: title, text: refs.map(\.label).joined(separator: "、"), references: refs))
+        stages.append(.init(title: title, text: refs.map(\.label).joined(separator: "、"), references: refs))
       }
     }
-    let name = NativeHintTechnique(key: kind).name
-    let positions = indices.map {
-      NativeHintReference.cell($0, digits: board.candidates[$0] & mask)
+    if family == nil, chains.isEmpty {
+      if let subtype = subtype {
+        stages.append(.init(title: name, text: NativeHintTechnique(key: subtype).name, references: []))
+      }
+      if !deletes.isEmpty { add("相关格", positions) }
+      if let house = house { add("所在单元", [.house(house)]) }
+      add("基础单元", bases.map(NativeHintReference.house))
+      add("覆盖单元", covers.map(NativeHintReference.house))
+      add("鳍候选", fins.map { .cell($0.cell, digits: NativeBoardSnapshot.bit($0.digit)) })
+      add("内鳍候选", endoFins.map { .cell($0.cell, digits: NativeBoardSnapshot.bit($0.digit)) })
     }
-    if let subtype = subtype {
-      stages.append(
-        .init(title: name, text: NativeHintTechnique(key: subtype).name, references: []))
+    stages += chainStages(on: board, anchor: chainAnchor)
+
+    let conclusions = deletes.map {
+      NativeHintReference.cell($0.cell, digits: NativeBoardSnapshot.bit($0.digit), removal: true)
     }
-    if !deletes.isEmpty { add("相关格", positions) }
-    if let house = house { add("所在单元", [.house(house)]) }
+    var refs = conclusions.isEmpty ? positions : conclusions
+    var lines = [String]()
     if entity.count == 2 {
       let index = entity[1]
-      if entity[0] == 3, (0..<81).contains(index) {
-        add("矛盾所在格", [.cell(index)])
-      } else if (0...2).contains(entity[0]), (0..<9).contains(index) {
-        add("矛盾所在单元", [.house([18, 0, 9][entity[0]] + index)])
+      let ref: NativeHintReference?
+      if entity[0] == 3, (0..<81).contains(index) { ref = .cell(index) }
+      else if (0...2).contains(entity[0]), (0..<9).contains(index) { ref = .house([18, 0, 9][entity[0]] + index) }
+      else { ref = nil }
+      if let ref {
+        // Verities also carry an entity: it identifies the set of exhaustive premises.
+        let location = kind.hasSuffix("_CONTRADICTION") ? "矛盾出现在" : "分支依据来自"
+        lines.append(location + ref.label + "。")
+        refs.insert(ref, at: 0)
       }
     }
-    add("基础单元", bases.map(NativeHintReference.house))
-    add("覆盖单元", covers.map(NativeHintReference.house))
-    let showFishStatistics = fishDisplayMode != 0 && NativeFineHints.fish(kind)
-    if showFishStatistics {
+    switch kind {
+    case "SIMPLE_COLORS_WRAP": lines.append("同色候选中存在互相看见的一对，因此这一色不能成立。")
+    case "SIMPLE_COLORS_TRAP": lines.append("待删候选同时看见两种颜色，无论哪一色成立，都能排除它。")
+    case "MULTI_COLORS_1": lines.append("两组染色中互相冲突的颜色不能同时成立。至少有一个相对的颜色成立。")
+    case "MULTI_COLORS_2": lines.append("待删的一色与另一组的两种颜色都冲突，因此这一色不能成立。")
+    case let value where value.hasPrefix("FORCING_") && value.hasSuffix("_VERITY"):
+      lines.append("各个可行的起点都导向同一结论。")
+    default: break
+    }
+    lines.append(
+      conclusions.isEmpty
+      ? "在 " + positions.map(\.label).joined(separator: "、") + " 填入 "
+        + values.map(String.init).joined(separator: "、") + "。"
+      : "删除 "
+        + zip(conclusions, deletes).map { $0.0.label + " 的 " + String($0.1.digit) }.joined(separator: "，") + "。")
+    if fishDisplayMode != 0 && NativeFineHints.fish(kind) {
       let vertices = Set(indices).subtracting(potentialCannibalistic.map(\.cell))
       let exo = Set(fins.map(\.cell)).subtracting(endoFins.map(\.cell))
       let predicted = Set(potential.map(\.cell)).union(potentialCannibalistic.map(\.cell))
       let groups = [("V", vertices), ("XF", exo), ("NF", Set(endoFins.map(\.cell))),
         ("EE", Set(deletes.map(\.cell))), ("CE", Set(cannibalistic.map(\.cell))), ("PE", predicted)]
-      let stats = groups.map { key, cells in
+      let statistics = groups.map { key, cells in
         let content = fishDisplayMode == 1 ? String(cells.count) : cells.sorted().map { NativeHintReference.cell($0).label }.joined(separator: "、")
         return key + "(" + content + ")"
       }
-      stages.append(.init(title: "鱼形统计", text: stats.joined(separator: "　"),
-        references: Set(groups.flatMap { $0.1 }).sorted().map { .cell($0) }))
+      lines.append(statistics.joined(separator: "　"))
+      refs += Set(groups.flatMap { $0.1 }).sorted().map { .cell($0) }
     }
-    func candidates(_ title: String, _ items: [Candidate]) {
-      let refs = items.map {
-        NativeHintReference.cell($0.cell, digits: NativeBoardSnapshot.bit($0.digit))
-      }
-      if !refs.isEmpty {
-        let text = zip(refs, items).map { $0.0.label + "(" + String($0.1.digit) + ")" }.joined(
-          separator: "、")
-        stages.append(.init(title: title, text: text, references: refs))
-      }
+    let finalRelations = stages.isEmpty && !chainAnchor.isEmpty ? linearProof?.edges ?? [] : []
+    if !finalRelations.isEmpty {
+      lines.append(finalRelations.map(\.text).joined(separator: "\n"))
+      refs += finalRelations.flatMap { [$0.from.reference, $0.to.reference] }
     }
-    if !showFishStatistics {
-      candidates("鳍候选", fins)
-      candidates("内鳍候选", endoFins)
-    }
-    candidates("自食候选", cannibalistic)
-    if siamese { candidates("双鱼共用的潜在自食候选", potentialCannibalistic) }
-    for index in alsCells.indices {
-      let set = alsDigits[index].reduce(UInt16(0)) { $0 | NativeBoardSnapshot.bit(UInt8($1)) }
-      add(
-        "几乎锁定集 " + String(index + 1),
-        alsCells[index].map { .cell($0, digits: board.candidates[$0] & set) })
-    }
-    for link in restricted where link.count == 5 {
-      let a = link[0]
-      let b = link[1]
-      guard alsCells.indices.contains(a), alsCells.indices.contains(b) else { continue }
-      let active = link[4] == 1 ? [link[2]] : link[4] == 2 ? [link[3]] : Array(link[2...3])
-      for digit in active where (1...9).contains(digit) {
-        let bit = NativeBoardSnapshot.bit(UInt8(digit))
-        let cells = (alsCells[a] + alsCells[b]).filter { board.candidates[$0] & bit != 0 }
-        add(
-          "集合 " + String(a + 1) + " 与 " + String(b + 1) + " 的受限公共候选 " + String(digit),
-          cells.map { .cell($0, digits: bit) })
-      }
-    }
-    for color in Set(colors.values).sorted() {
-      add(
-        "色组 " + String(color + 1),
-        colors.keys.filter { colors[$0] == color }.sorted().map { .cell($0, digits: mask) })
-    }
-    for chain in chains {
-      let links = nodes(chain)
-      if !links.isEmpty {
-        stages.append(
-          .init(title: "推理链", text: links.map(\.1).joined(), references: links.map(\.0)))
-      }
-    }
-    let conclusions = deletes.map {
-      NativeHintReference.cell($0.cell, digits: NativeBoardSnapshot.bit($0.digit), removal: true)
-    }
-    let text =
-      conclusions.isEmpty
-      ? "在 " + positions.map(\.label).joined(separator: "、") + " 填入 "
-        + values.map(String.init).joined(separator: "、") + "。"
-      : "删除 "
-        + zip(conclusions, deletes).map { $0.0.label + " 的 " + String($0.1.digit) }.joined(
-          separator: "，") + "。"
-    stages.append(
-      .init(title: name, text: text, references: conclusions.isEmpty ? positions : conclusions))
+    stages.append(.init(title: name, text: lines.joined(separator: "\n\n"), references: refs, relations: finalRelations))
     return stages
   }
 }

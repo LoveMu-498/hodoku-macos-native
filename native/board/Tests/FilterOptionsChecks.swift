@@ -47,17 +47,22 @@ enum FilterOptionsChecks {
         try expect(frame.filterHighlights(at: 2).cell, "OR accepts 1")
         frame.filterAnyDigit = false
         frame.countFilters = [3]
-        try expect(frame.filterHighlights(at: 2).cell, "count or digit")
+        try expect(frame.filterHighlights(at: 2).countDots && !frame.filterHighlights(at: 2).cell, "secondary count remains visible when digits miss")
         frame.inverseFilter = true
         try expect(!frame.filterHighlights(at: 2).cell && frame.filterHighlights(at: 0).cell, "inverse of union")
         frame.inverseFilter = false
         frame.digitFilter = 3
-        try expect(frame.filterHighlights(at: 2).digits == 3, "overlap marks")
+        try expect(frame.filterHighlights(at: 2).digitCell && frame.filterHighlights(at: 2).countDots
+                   && frame.filterHighlights(at: 2).digits == 0, "digit fill and dots at the same cell")
+        frame.filterPriority = .counts
+        try expect(frame.filterHighlights(at: 2).countCell == 3 && frame.filterHighlights(at: 2).digits == 3,
+                   "count fill and only the two matching digits")
         frame.onlySmallFilters = true
         try expect(!frame.filterHighlights(at: 2).cell && frame.filterHighlights(at: 2).digits == 11, "small count marks")
         frame.showCandidates = false
         try expect(frame.filterHighlights(at: 2).digits == 0, "user candidates")
         frame.digitFilter = 16
+        frame.filterPriority = .digits
         frame.highlightingGivens = true
         try expect(frame.filterHighlights(at: 0).cell, "selected given")
 
@@ -67,7 +72,7 @@ enum FilterOptionsChecks {
         colors.showCandidates = false
         colors.page.boxes.groups[0] = [2, 5]
         colors.page.board.userCandidates[2] = 3
-        colors.page.board.userCandidates[3] = 36 // Candidates 3 and 6 stay off the stripe scan.
+        colors.page.board.userCandidates[3] = 36
         colors.page.board.userCandidates[5] = 73
         colors.page.board.userCandidates[6] = 292 // 3, 6 and 9.
         colors.page.board.userCandidates[7] = 15
@@ -93,87 +98,55 @@ enum FilterOptionsChecks {
             guard let rgb = color.components, rgb.count == 4 else { return false }
             return (0..<3).allSatisfy { abs(CGFloat(pixel[$0]) - rgb[$0] * 255) < 2 }
         }
-        func luminance(_ channels: [CGFloat]) -> CGFloat {
-            zip(channels, [0.2126, 0.7152, 0.0722]).reduce(0) { sum, pair in
-                let (channel, weight) = pair
-                let linear = channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
-                return sum + linear * weight
-            }
-        }
         for mode in [BoardColorMode.light, .dark] {
             colors.colorMode = mode
             colors.digitFilter = 1
-            colors.countFilters = []
-            let digitOnly = try image(colors)
             colors.countFilters = [2, 3]
-            let overlap = try image(colors)
-            colors.digitFilter = 0
-            let countOnly = try image(colors)
-            func stripeStarts(_ bitmap: NSBitmapImageRep, cell: Int, x: Int) -> [Int] {
-                var starts: [Int] = []
-                var inside = false
-                let base = pixel(digitOnly, cell: cell, x: x, y: 50)[1]
-                for y in 5...94 {
-                    let delta = pixel(bitmap, cell: cell, x: x, y: y)[1] - base
-                    let band = (mode == .dark ? delta : -delta) >= 9
-                    if band && !inside { starts.append(y) }
-                    inside = band
-                }
-                return starts
-            }
-            for bitmap in [countOnly, overlap] {
-                for (cell, count, direction) in [(3, 2, 1), (6, 3, -1)] {
-                    let left = stripeStarts(bitmap, cell: cell, x: 47)
-                    let right = stripeStarts(bitmap, cell: cell, x: 53)
-                    try expect(left.count == count && right.count == count &&
-                               zip(left.dropFirst(), right.dropFirst()).allSatisfy { abs(($1 - $0) - 6 * direction) <= 1 },
-                               "\(mode) \(count) stripes with the correct slope across the cell: \(left), \(right)")
-                }
-                try expect(pixel(bitmap, cell: 3, x: 65, y: 34) != pixel(digitOnly, cell: 3, x: 65, y: 34) &&
-                           pixel(bitmap, cell: 3, x: 33, y: 2) != pixel(digitOnly, cell: 3, x: 33, y: 2) &&
-                           pixel(bitmap, cell: 4, x: 4, y: 34) == pixel(digitOnly, cell: 4, x: 4, y: 34),
-                           "\(mode) stripes reach the boundary and stay clipped to the cell")
-                let base = pixel(digitOnly, cell: 3, x: 65, y: 33)[1]
-                let center = abs(pixel(bitmap, cell: 3, x: 65, y: 33)[1] - base)
-                let edge = abs(pixel(bitmap, cell: 3, x: 65, y: 22)[1] - base)
-                try expect(edge > 0 && center > edge && center <= (mode == .dark ? 17 : 28),
-                           "\(mode) stripe has a soft edge and restrained contrast: \(edge), \(center)")
-            }
+            colors.filterPriority = .digits
+            let dots = try image(colors)
             let visual = colors.visual.rendered(mode)
             let green = visual.color("possibleCellColor")
-            try expect(matches(pixel(overlap, cell: 2, x: 50, y: 50), green) &&
-                       matches(pixel(overlap, cell: 5, x: 38, y: 42), green) &&
-                       matches(pixel(overlap, cell: 7, x: 50, y: 50), green),
-                       "\(mode) green remains visible between the stripes")
-            try expect(pixel(overlap, cell: 2, x: 60, y: 28) != pixel(countOnly, cell: 2, x: 60, y: 28) &&
-                       pixel(overlap, cell: 2, x: 60, y: 28) != pixel(digitOnly, cell: 2, x: 60, y: 28),
-                       "\(mode) the count stripe and the green fill remain visible at their intersection")
-            try expect(matches(pixel(overlap, cell: 2, x: 50, y: 2), visual.color("aktCellColor")) &&
-                       zip(pixel(overlap, cell: 5, x: 1, y: 50), pixel(digitOnly, cell: 5, x: 1, y: 50))
-                           .allSatisfy { abs($0 - $1) <= 12 },
-                       "\(mode) active selection and group box stay above the stripes")
-            let glyph = geometry.rect(2, digit: 1)
-            let ink = visual.color("candidateColor")
-            let foreground = luminance(ink.components!) + 0.05
-            for (cell, x, y) in [(2, 60, 28), (5, 50, 50)] {
-                let background = luminance(pixel(overlap, cell: cell, x: x, y: y).map { CGFloat($0) / 255 }) + 0.05
-                try expect(max(foreground, background) / min(foreground, background) >= 4.5,
-                           "\(mode) candidate ink has contrast over green and count-stripe fill")
+            try expect(matches(pixel(dots, cell: 2, x: 50, y: 50), green) &&
+                       matches(pixel(dots, cell: 7, x: 50, y: 50), green),
+                       "\(mode) digits fill both overlapping and digit-only cells")
+            for (cell, count) in [(2, 2), (5, 3)] {
+                let rect = geometry.rect(cell)
+                let dotsAt = BoardPainter.countDotRects(count, in: rect, occupied: [])
+                try expect(dotsAt.count == count && dotsAt.allSatisfy {
+                    $0.maxY < rect.maxY - 3 && $0.midY > rect.minY + 0.8 * rect.height &&
+                    matches(pixel(dots, x: Int($0.midX), y: Int($0.midY)), CandidateFilterColors.dots(mode: mode))
+                }, "\(mode) \(count) solid pips away from the selected or annotated perimeter")
             }
-            var glyphPixels = 0
-            var preservedPixels = 0
-            for y in Int(glyph.minY)..<Int(glyph.maxY) {
-                for x in Int(glyph.minX)..<Int(glyph.maxX) where matches(pixel(digitOnly, x: x, y: y), ink) {
-                    glyphPixels += 1
-                    if matches(pixel(overlap, x: x, y: y), ink) { preservedPixels += 1 }
-                }
+            try expect(matches(pixel(dots, cell: 2, x: 50, y: 2), visual.color("aktCellColor")),
+                       "\(mode) single selection remains visible over the filter")
+            colors.filterPriority = .counts
+            let faces = try image(colors)
+            for (cell, count) in [(3, 2), (6, 3)] {
+                let rect = geometry.rect(cell)
+                let mark = BoardPainter.countDotRects(count, in: rect, occupied: [])[0]
+                try expect(matches(pixel(faces, x: Int(mark.midX), y: Int(mark.midY)),
+                                   CandidateFilterColors.fill(forCount: count, mode: mode)),
+                           "\(mode) \(count) uses a face without pips")
             }
-            try expect(glyphPixels >= 10 && preservedPixels == glyphPixels, "\(mode) candidate ink stays above the stripes")
+            let slot = geometry.rect(7, digit: 1)
+            try expect(matches(pixel(faces, x: Int(slot.midX), y: Int(slot.minY + slot.height * 0.88)),
+                               CandidateFilterColors.accent(mode: mode)) &&
+                       !matches(pixel(faces, cell: 7, x: 50, y: 50), green),
+                       "\(mode) secondary digit leaves a localized green underline")
             colors.onlySmallFilters = true
             let small = try image(colors)
-            try expect(pixel(small, cell: 3, x: 65, y: 34) == pixel(digitOnly, cell: 3, x: 65, y: 34),
-                       "\(mode) candidate-only filtering clears the full-cell stripes")
+            try expect(!matches(pixel(small, cell: 3, x: 50, y: 50),
+                                CandidateFilterColors.fill(forCount: 2, mode: mode)),
+                       "\(mode) candidate-only setting prevents a count face")
             colors.onlySmallFilters = false
+        }
+        for width in [CGFloat(26), 44, 85] {
+            let rect = CGRect(x: 0, y: 0, width: width, height: width)
+            let slot = width / 3
+            let marked = CGRect(x: slot, y: slot * 2, width: slot, height: slot).insetBy(dx: 0.12 * slot, dy: 0.12 * slot)
+            let dots = BoardPainter.countDotRects(3, in: rect, occupied: [marked])
+            try expect(dots.count == 3 && dots.allSatisfy { rect.contains($0) && !$0.intersects(marked) },
+                       "dots avoid a colored bottom-center candidate at \(width) points")
         }
 
         guard let profile = ProcessInfo.processInfo.environment["HODOKU_NATIVE_DATA_DIR"] else { throw BoardFileError.unsafeLocation }
@@ -283,6 +256,45 @@ enum FilterOptionsChecks {
         model.toggleCountFilter(2)
         clickFilter(4, [])
         try expect(!NativeBoardStatus(model: model).filtered && model.progress.current.board == original, "filter actions leave board intact")
+        model.toggleHintDigit(4, additive: false)
+        model.toggleCountFilter(3)
+        let savedFilters = model.candidateFilters
+        for additive in [false, true] {
+            let multiple = savedFilters.applying(.digit(2, additive: true)).applying(.prioritize(.counts))
+            let preview = multiple.applying(.digit(4, additive: additive), preview: true)
+            try expect(preview.digits == multiple.digits && preview.counts == multiple.counts && preview.primary == .digits,
+                       "previewing an active digit keeps all selected digits and promotes their family")
+        }
+        model.beginFilterKey(.digit(4, additive: false), code: 118, at: 500)
+        try expect(model.candidateFilterPreview?.digits == savedFilters.digits && model.candidateFilterPreview?.primary == .digits
+                   && model.candidateFilters == savedFilters, "holding an active digit shows it")
+        try expect(model.endFilterKey(118, at: 800) && model.candidateFilters == savedFilters, "releasing the held digit restores priority")
+        model.beginFilterKey(.digit(2, additive: false), code: 120, at: 1000)
+        try expect(model.candidateFilterPreview?.digits == 2 && model.candidateFilterPreview?.primary == .digits
+                   && model.candidateFilters == savedFilters && model.frame.digitFilter == savedFilters.digits,
+                   "key preview changes only the display projection")
+        try expect(!model.endFilterKey(109, at: 1260) && model.endFilterKey(120, at: 1260)
+                   && model.candidateFilters == savedFilters && model.candidateFilterPreview == nil, "long hold restores both selections and priority")
+        model.beginFilterKey(.digit(2, additive: false), code: 120, at: 2000)
+        try expect(model.endFilterKey(120, at: 2050) && model.hintDigits == 2 && model.candidateFilters.primary == .digits
+                   && model.countFilters == [3], "short filter tap applies once")
+        model.beginFilterKey(.count(3), code: 109, at: 2500)
+        try expect(model.candidateFilterPreview?.counts == [3] && model.candidateFilterPreview?.primary == .counts
+                   && model.candidateFilters.primary == .digits, "holding an active count shows it")
+        try expect(model.endFilterKey(109, at: 2800) && model.countFilters == [3]
+                   && model.candidateFilters.primary == .digits, "releasing the held count restores priority")
+        model.beginFilterKey(.count(2), code: 109, at: 3000)
+        model.escape()
+        try expect(model.candidateFilterPreview == nil && !model.endFilterKey(109, at: 3010)
+                   && model.countFilters == [3], "escape cancels the held press without a late commit")
+        model.applyFilter(.prioritize(.counts))
+        try expect(model.candidateFilters.primary == .counts && model.hintDigits == 2 && model.countFilters == [3],
+                   "family button promotes without changing selection")
+        model.beginFilterKey(.count(3), code: 109, at: 4000)
+        try expect(model.endFilterKey(109, at: 4050) && model.countFilters.isEmpty, "tapping an active count still removes it")
+        try expect(model.candidateFilters.primary == .digits, "active family regains the full cell when the other is cleared")
+        model.toggleHintDigit(2, additive: false)
+        try expect(model.progress.current.board == original, "temporary and committed filters preserve board facts")
         try expect(!model.statusPaletteWheel(1, at: 1000), "play has no palette wheel")
         model.chooseTool(.color)
         let firstColor = model.color
@@ -298,7 +310,7 @@ enum FilterOptionsChecks {
         status = NativeBoardStatus(model: model)
         try expect(status.grade == nil && status.score == nil && status.mode == "作答", "unrated import")
         print("PASS filter AND/OR, inverse union, overlap, small markers, givens, user masks, clue editing and settings migration")
-        print("PASS digit filter wheel wrap, multi-selection gating, and light/dark count bands")
+        print("PASS digit filter wheel wrap, multi-selection gating, and light/dark count faces and dotted cues")
         print("PASS board status, selected value source, frozen marks and annotation palette wheel")
     }
 }

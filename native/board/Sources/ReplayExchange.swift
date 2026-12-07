@@ -118,7 +118,10 @@ enum ReplayExchange {
                     try exchangeRequire(namespaces.insert(try record["namespace"].identifier()).inserted, "原生数据命名重复")
                     _ = try record["version"].number(1...65535)
                     try exchangeRequire(expected == digest(record["binding"]), "原生数据绑定失效")
-                    _ = try blob(record["data"])
+                    let data = try blob(record["data"])
+                    if try record["namespace"].identifier() == "hodoku.branch-proofs", try record["version"].number(1...65535) == 1 {
+                        frame.branchProofs = try JSONDecoder().decode([ReplayBranchProof].self, from: data)
+                    }
                 }
                 if !preview.isNull {
                     try preview.exact("mime coverage binding data")
@@ -330,6 +333,13 @@ enum ReplayExchange {
             "elapsedMs": .int(Int(frame.elapsedMillis)), "board": b, "display": .array(display),
             "native": .array([]), "preview": .null,
         ]
+        if let routes = frame.branchProofs, !routes.isEmpty {
+            let bytes = try JSONEncoder().encode(routes)
+            fields["native"] = .array([.record([
+                "namespace": .string("hodoku.branch-proofs"), "version": .int(1),
+                "binding": .string(binding(.record(fields))), "data": .string(bytes.base64EncodedString())
+            ])])
+        }
         if let png {
             fields["preview"] = .record([
                 "mime": .string("image/png"), "coverage": .string("full-frame"),

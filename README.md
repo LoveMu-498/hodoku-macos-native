@@ -6,6 +6,13 @@
 
 `2.4.0 Beta 1` 为公开预览版，采用 ad-hoc 签名，未经 Apple 公证。
 
+<!-- capture-hodoku-native-live-preview -->
+## 棋盘字号实时预览
+
+[![演示视频封面](docs/media/hodoku-native-live-preview-preview.png)](https://github.com/LoveMu-498/hodoku-macos-native/pull/2)
+
+[观看演示](https://github.com/user-attachments/assets/6cf457e4-f9cb-4427-9dbe-f798f6b3e9c9) · 在新版「难度与字体」中，将数字字号／格宽从 0.6 调成 0.78，右上角的示例数字随之放大。录制使用隔离配置和合成题，不写入日常设置或作答。
+
 ## 看懂下一步
 
 ![示例题的中心格 R5C5 只剩候选 5。图中高亮它所在的行、列和九宫格。](assets/readme/naked-single.svg)

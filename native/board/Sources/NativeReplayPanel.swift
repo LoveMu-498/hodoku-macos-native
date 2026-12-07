@@ -167,6 +167,16 @@ struct NativeReplayPanel: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 if frame.label != frame.text || frame.text.isEmpty { Text(frame.label).font(.headline) }
+                ForEach(frame.branchProofs ?? [], id: \.conclusion) { proof in
+                    DisclosureGroup(proof.conclusion) {
+                        ForEach(proof.routes, id: \.assumption) { route in
+                            VStack(alignment: .leading) {
+                                Text(route.assumption).bold()
+                                Text(route.steps.joined(separator: "\n"))
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
                 ForEach(frame.notices, id: \.self) { Text($0).font(.callout).bold() }
                 if !frame.text.isEmpty { Text(frame.text).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("replay-text") }
             }.frame(maxWidth: .infinity, alignment: .leading)

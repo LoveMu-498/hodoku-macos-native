@@ -2,6 +2,9 @@
 "%lld 个空格，%lld 种候选" = "%lld leere Zellen, %lld Kandidatenziffern";
 "%lld 个给定数" = "%lld Vorgaben";
 "%lld 分" = "%lld Punkte";
+"已得 %lld 分" = "%lld erzielt";
+"已得分" = "Erzielte Punkte";
+"按当前盘面已完成的参考解题步骤计分。" = "Punkte für abgeschlossene Schritte des Referenzlösungswegs auf dem aktuellen Brett.";
 "%lld 项" = "%lld Einträge";
 "Franken 鱼" = "Franken-Fische";
 "HoDoKu 库格式…" = "HoDoKu-Bibliotheksformat …";
@@ -17,6 +20,8 @@
 "七阶鱼（Leviathan）" = "Leviathan";
 "上一帧" = "Vorheriges Bild";
 "上一档" = "Vorherige Stufe";
+"上一步" = "Zurück";
+"下一步" = "Weiter";
 "上个操作" = "Vorherige Aktion";
 "上移" = "Nach oben";
 "下一帧" = "Nächstes Bild";
@@ -218,6 +223,9 @@
 "强制链（Forcing Chain）" = "Forcing Chain";
 "当前图案" = "Aktuelles Muster";
 "当前思路" = "Aktueller Lösungsansatz";
+"筛选 1 或 2 个数字，或使用选框、自由链。" = "Nach einer oder zwei Ziffern filtern oder eine Rahmenauswahl oder freie Kette verwenden.";
+"补全有效的自由链后再查找。" = "Zum Suchen eine gültige freie Kette vervollständigen.";
+"选框内至少需要一个空格。" = "Die Rahmenauswahl muss mindestens ein leeres Feld enthalten.";
 "当前支持的技巧无法继续。" = "Kein weiterer Schritt verfügbar.";
 "录题时删除后移到下一格" = "Nach Löschen einer Vorgabe zur nächsten Zelle springen";
 "彩色数独" = "ColorKu";
@@ -411,6 +419,10 @@
 "语言" = "Sprache";
 "调整" = "Anpassen";
 "起点" = "Startpunkt";
+"预览中，%d 个起点至少一个为真" = "Vorschau für %d Startpunkte, davon mindestens einer wahr";
+"采纳起点" = "Startpunkte übernehmen";
+"查看 %d 项起点合并" = "%d Zusammenfassungen anzeigen";
+"标记起点（G）\n绿色外框标出起点。同一色组的起点共同构成一个假设。\n圈出的起点至少有一个为真。\n叉出的起点全部为假。" = "Startpunkte markieren (G)\nEine grüne Umrandung kennzeichnet einen Startpunkt. Die Startpunkte einer Farbgruppe bilden eine gemeinsame Annahme.\nMindestens ein eingekreister Startpunkt ist wahr.\nAlle durchgestrichenen Startpunkte sind falsch.";
 "跟随系统" = "Systemeinstellung";
 "近锁定集" = "Fast geschlossene Mengen";
 "近锁定集与矩形" = "Fast geschlossene Mengen und Rechtecke";
@@ -539,6 +551,7 @@
 "将打开仅含给定数的新作答。当前作答会保存在回放库。" = "Ein separater Versuch nur mit den Vorgaben wird geöffnet. Der aktuelle Versuch bleibt in der Wiedergabebibliothek erhalten.";
 "修改给定数" = "Vorgaben bearbeiten";
 "M 填数　T 标色　P 涂鸦　L 自由链　S 选框" = "M Eingeben   T Färben   P Zeichnen   L Verknüpfen   S Rahmen";
+"涂鸦时按 W 切换局部擦除和整笔擦除" = "Beim Zeichnen mit W zwischen teilweisem Radieren und dem Löschen ganzer Striche wechseln.";
 "⌥F12 开始提示　⌘F12 继续提示　F12 完整提示" = "⌥F12 Hinweis beginnen   ⌘F12 Hinweis fortsetzen   F12 Vollständiger Hinweis";
 "⌥⌘F12 选择技巧　⇧F12 当前思路" = "⌥⌘F12 Technik wählen   ⇧F12 Aktuelle Überlegung";
 "H 预览提示　Q 查看上一步　F11 填入全部单数" = "H Hinweisvorschau   Q Vorheriger Zug   F11 Alle Singles eintragen";
@@ -550,6 +563,7 @@
 "给定数不能修改。" = "Vorgaben können nicht geändert werden.";
 "这里没有可填入的候选数。" = "Hier gibt es keinen Kandidaten zum Eintragen.";
 "当前盘面没有这个候选数。" = "Dieser Kandidat kommt auf dem aktuellen Brett nicht vor.";
+"链边尚未在当前盘面证实，仅可预览或转录。" = "Das aktuelle Brett bestätigt nicht alle Verbindungen. Sie können die Schlussfolgerung ansehen oder übertragen.";
 "预览答案" = "Lösungsvorschau";
 "查看完整依据和待应用的结论" = "Begründung und geplante Änderungen ansehen";
 "未找到匹配的解题步骤。可更换筛选，或按 ⌥F12 查找全盘。" = "Kein passender Schritt. Filter ändern oder mit ⌥F12 das ganze Feld durchsuchen.";
@@ -608,13 +622,14 @@
 "当前技巧无法继续推演。" = "Mit den aktuellen Techniken ist kein weiterer Schritt möglich.";
 "计算超时，已列出找到的步骤。" = "Zeitlimit erreicht. Die bisher gefundenen Schritte werden angezeigt.";
 "完成" = "Fertig";
-"更改即时保存" = "Änderungen werden sofort gespeichert";
+"设置已保存" = "Einstellungen gespeichert";
 "请选择 .hodoku-settings 设置文件。" = "Wähle eine .hodoku-settings-Datei.";
 "正在查找步骤…" = "Nächster Schritt wird gesucht …";
 
 "` 分析或下一档　⇧` 上一档　⌥` 重新匹配" = "` Analysieren oder weiter   ⇧` Zurück   ⌥` Neu suchen";
 "Tab 当前思路　⌥⌘F12 选择技巧" = "Tab Aktueller Ansatz   ⌥⌘F12 Technik auswählen";
-"回车 应用预览。填数时可填单数或切换筛选候选。" = "Eingabe wendet die Vorschau an, setzt einen Einzelwert oder schaltet den gefilterten Kandidaten um.";
+"回车 预览框选、自由链和涂鸦结论，再按一次应用。填数时可直填单数或切换筛选候选。" = "Eingabe zeigt die Vorschau für Rahmen, freie Ketten und Skizzen. Erneut drücken, um das Ergebnis anzuwenden. Beim Ausfüllen setzt die Taste Einzelwerte oder schaltet den gefilterten Kandidaten um.";
+"这个结论只改涂鸦起点。按反引号键可采纳。" = "Diese Schlussfolgerung ändert nur Skizzen-Startpunkte. Mit der Gravis-Taste übernehmen.";
 "查看提示" = "Hinweis ansehen";
 "快捷键与进展" = "Tastenkürzel und Fortschritt";
 "预览实例" = "Beispiel hervorheben";
@@ -627,4 +642,63 @@
 "解题" = "Lösen";
 "分析当前线索" = "Aktuelle Hinweise analysieren";
 "分享棋盘…" = "Raster teilen…";
-"Tab 当前思路　⇧⌘O 解题路径　⇧⌘A 选择技巧" = "Tab Aktuelle Überlegung   ⇧⌘O Lösungsweg   ⇧⌘A Technik auswählen";
+"Tab 按当前线索查找，无线索时打开「选择技巧」" = "Tab sucht anhand der aktuellen Hinweise. Ohne Hinweise öffnet sich die Technikauswahl.";
+"⇧⌘O 解题路径　⇧⌘A 选择技巧" = "⇧⌘O Lösungsweg   ⇧⌘A Technik auswählen";
+"技巧列表中的 ⌘1–9 定位到第 1–9 个技巧" = "⌘1–9 wählt eine der ersten neun Techniken in der Liste aus";
+"已打开整盘技巧列表" = "Technikliste für das ganze Feld geöffnet";
+"拖动调整顺序" = "Zum Umsortieren ziehen";
+"启用此技巧" = "Diese Technik aktivieren";
+"停用此技巧" = "Diese Technik deaktivieren";
+"已启用" = "Aktiviert";
+"已停用" = "Deaktiviert";
+
+"纯净模式" = "Ruhemodus";
+"开启时关闭作答粒子、数字滚动、连击提示、作答音效和触感。关闭时恢复这些反馈，声音仍由操作音效开关控制。" = "Deaktiviert Partikel, rollende Zahlen, Serienanzeigen, Spieltöne und Haptik. Ausschalten stellt das Feedback wieder her. Die Einstellung für Bedientöne regelt weiterhin die Töne.";
+"连击 ×%lld" = "Serie ×%lld";
+"高阶技巧" = "Fortgeschrittene Technik";
+"预览提示引用" = "Hinweisverweise anzeigen";
+"滚动浏览本档引用。点按保持或取消保持。" = "Durch die Verweise dieser Stufe scrollen. Zum Fixieren oder Lösen der Hervorhebung klicken.";
+"步骤说明" = "Schritterklärung";
+
+"多值格" = "Kandidatenanzahl";
+"筛选预览" = "Filtervorschau";
+
+"假设预览" = "Annahmevorschau";
+"请先在当前色组标记有效的假设起点。" = "Markieren Sie zuerst eine gültige Ausgangsannahme in der aktuellen Farbgruppe.";
+"此候选无法加入当前假设起点。" = "Dieser Kandidat kann der aktuellen Ausgangsannahme nicht hinzugefügt werden.";
+"当前假设下没有可新增的已验证结论。" = "Unter dieser Annahme gibt es keine neuen bestätigten Schlussfolgerungen.";
+"已将结论记入%@色组" = "Schlussfolgerungen in Farbgruppe %@ eingetragen";
+
+"转换" = "Übertragen";
+"放弃返回" = "Verwerfen und zurück";
+"转换并返回" = "Übertragen und zurück";
+"放弃返回（Esc）" = "Verwerfen und zurück (Esc)";
+"转换并返回（↩）" = "Übertragen und zurück (↩)";
+"涂鸦 %@ 组假设" = "Annahme der Notizgruppe %@";
+"当前链假设" = "Annahme der aktuellen Kette";
+"尚未标记起点" = "Kein Start markiert";
+"请先在当前涂鸦色组标记有效的假设起点。" = "Markiere zuerst eine gültige Annahme in der aktuellen Farbgruppe.";
+"先借用涂鸦，为当前链标记起点。" = "Leihe das Zeichenwerkzeug aus, um eine Startannahme für diese Kette zu markieren.";
+"%@ 为真" = "%@ ist wahr";
+"%@ 至少一真" = "Mindestens einer von %@ ist wahr";
+"%@ 为假" = "%@ falsch";
+"%lld 个叉" = "%lld als falsch markiert";
+"%lld 个圈" = "%lld als wahr markiert";
+"%@和%@" = "%@ und %@";
+"将 %@ 交回涂鸦 %@ 组？" = "%1$@ an Notizgruppe %2$@ zurückgeben?";
+"留为当前链的条件？" = "Diese Bedingung für die aktuelle Kette übernehmen?";
+"请在底栏选择" = "Unten eine Aktion wählen";
+"将 %@ 接回当前链尾？" = "%@ an diese Kette anhängen?";
+"确认此步" = "Schritt bestätigen";
+"转换（⇧↩）" = "Übertragen (⇧↩)";
+"替换当前色组起点" = "Startpunkte dieser Gruppe ersetzen";
+"请先双击标出矩形的两个基础数" = "Zuerst die beiden Basisziffern des Rechtecks doppelklicken";
+"所标候选未通过起点验证" = "Die markierten Kandidaten wurden als Startpunkte nicht bestätigt";
+"已更新候选标记" = "Kandidatenmarkierungen aktualisiert";
+"目标色组已有起点，请选择其他色组或替换起点" = "Andere Gruppe wählen oder vorhandene Startpunkte ersetzen";
+"已记入%@组起点" = "Als Startpunkte der Gruppe %@ gespeichert";
+"推理预览" = "Vorschau der Schlussfolgerung";
+"推理中" = "Prüfung läuft";
+"仅可预览" = "Nur Vorschau";
+"确认转录" = "Übertragung bestätigen";
+"查看当前推导的结论或与线索匹配的技巧。" = "Schlussfolgerungen oder eine zu den ausgewählten Hinweisen passende Technik ansehen.";

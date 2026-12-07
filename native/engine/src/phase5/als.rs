@@ -6,7 +6,9 @@ use crate::board::digits;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 mod chain;
+mod marked;
 mod sue;
+pub(super) use marked::Selection as MarkedSelection;
 
 pub fn supports(kind: &str) -> bool {
     matches!(
@@ -98,6 +100,14 @@ struct Link {
     second: u8,
 }
 fn links(groups: &[Als], overlap: bool, cancelled: &dyn Fn() -> bool) -> Vec<Link> {
+    restricted_links(groups, overlap, None, cancelled)
+}
+fn restricted_links(
+    groups: &[Als],
+    overlap: bool,
+    marked: Option<&[u16]>,
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<Link> {
     let mut result = Vec::new();
     for (i, a) in groups.iter().enumerate() {
         if cancelled() {
@@ -114,7 +124,8 @@ fn links(groups: &[Als], overlap: bool, cancelled: &dyn Fn() -> bool) -> Vec<Lin
                 first: 0,
                 second: 0,
             };
-            for digit in digits(a.mask & b.mask) {
+            let active = marked.map_or(511, |masks| masks[i] & masks[j]);
+            for digit in digits(a.mask & b.mask & active) {
                 let d = usize::from(digit);
                 let locations = a.inside[d] | b.inside[d];
                 if locations & shared == 0
@@ -172,7 +183,12 @@ fn draw_link(a: &Als, b: &Als, digit: u8, as_chain: bool, step: &mut Step) {
         }
     }
 }
-fn xz(groups: &[Als], links: &[Link], visit: &mut dyn FnMut(Step) -> Option<Step>) -> Option<Step> {
+fn xz(
+    groups: &[Als],
+    links: &[Link],
+    record_restrictions: bool,
+    visit: &mut dyn FnMut(Step) -> Option<Step>,
+) -> Option<Step> {
     for rc in links {
         if rc.a > rc.b {
             continue;
@@ -201,6 +217,10 @@ fn xz(groups: &[Als], links: &[Link], visit: &mut dyn FnMut(Step) -> Option<Step
             b.record(&mut step);
             draw_link(a, b, rc.first, false, &mut step);
             draw_link(a, b, rc.second, false, &mut step);
+            if record_restrictions {
+                let active = if rc.second == 0 { 1 } else { 3 };
+                step.restricted.push((0, 1, rc.first, rc.second, active));
+            }
             if let Some(result) = visit(step) {
                 return Some(result);
             }
@@ -212,6 +232,7 @@ fn xy_wing(
     groups: &[Als],
     links: &[Link],
     overlap: bool,
+    record_restrictions: bool,
     visit: &mut dyn FnMut(Step) -> Option<Step>,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Step> {
@@ -268,9 +289,14 @@ fn xy_wing(
                 a.record(&mut step);
                 b.record(&mut step);
                 c.record(&mut step);
-                for (end, link) in [(a, p), (b, &q)] {
+                for (index, (end, link)) in [(a, p), (b, &q)].into_iter().enumerate() {
                     draw_link(end, c, link.first, false, &mut step);
                     draw_link(end, c, link.second, false, &mut step);
+                    if record_restrictions {
+                        let active = if link.second == 0 { 1 } else { 3 };
+                        step.restricted
+                            .push((index, 2, link.first, link.second, active));
+                    }
                 }
                 if let Some(result) = visit(step) {
                     return Some(result);
@@ -305,8 +331,8 @@ pub fn first_with_options(
     }
     let links = links(&groups, allow_overlap, cancelled);
     match kind {
-        "ALS_XZ" => xz(&groups, &links, &mut Some),
-        "ALS_XY_WING" => xy_wing(&groups, &links, allow_overlap, &mut Some, cancelled),
+        "ALS_XZ" => xz(&groups, &links, false, &mut Some),
+        "ALS_XY_WING" => xy_wing(&groups, &links, allow_overlap, false, &mut Some, cancelled),
         "ALS_XY_CHAIN" => chain::search(
             &groups,
             &links,
@@ -448,10 +474,10 @@ fn enumerate(
             }
             match kind {
                 "ALS_XZ" => {
-                    xz(&groups, &edges, &mut collect);
+                    xz(&groups, &edges, false, &mut collect);
                 }
                 "ALS_XY_WING" => {
-                    xy_wing(&groups, &edges, overlap, &mut collect, cancelled);
+                    xy_wing(&groups, &edges, overlap, false, &mut collect, cancelled);
                 }
                 "ALS_XY_CHAIN" => {
                     steps = chain::search(

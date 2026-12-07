@@ -15,7 +15,11 @@ final class NativeSettingsPanel: NSPanel, NSSearchFieldDelegate {
     private let search = NSSearchField()
     private let done = DoneButton()
     private let heading = NSTextField(labelWithString: "")
-    private let feedback = NSTextField(labelWithString: "")
+    private let feedback = NSImageView()
+    private let writingIcon = NSImage(systemSymbolName: "externaldrive.badge.arrow.down", accessibilityDescription: nil)
+        ?? NSImage(systemSymbolName: "externaldrive", accessibilityDescription: nil)
+    private let savedIcon = NSImage(systemSymbolName: "externaldrive.badge.checkmark", accessibilityDescription: nil)
+    private var nextFeedback: DispatchWorkItem?
     private let query = SettingsSearch()
     private var preferenceChanges: AnyCancellable?
 
@@ -35,8 +39,12 @@ final class NativeSettingsPanel: NSPanel, NSSearchFieldDelegate {
         search.widthAnchor.constraint(equalToConstant: size.width >= 650 ? 198 : 142).isActive = true
         search.controlSize = .regular
         heading.font = .systemFont(ofSize: 16, weight: .semibold)
-        feedback.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        feedback.textColor = .secondaryLabelColor
+        feedback.image = savedIcon
+        feedback.symbolConfiguration = .init(pointSize: 15, weight: .medium)
+        feedback.contentTintColor = .systemGreen
+        feedback.isHidden = true
+        feedback.setAccessibilityElement(true)
+        feedback.setAccessibilityIdentifier("settings-save-confirmation")
 
         done.target = self
         done.action = #selector(finish)
@@ -49,11 +57,15 @@ final class NativeSettingsPanel: NSPanel, NSSearchFieldDelegate {
         bar.spacing = 12
         bar.alignment = .centerY
 
-        let footer = NSStackView(views: [feedback, NSView(), done])
+        let footerSpace = NSView()
+        footerSpace.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let footer = NSStackView(views: [feedback, footerSpace, done])
         footer.spacing = 12
         footer.alignment = .centerY
 
-        let detail = NSHostingView(rootView: SettingsContent(workspace: workspace, search: query))
+        let detail = NSHostingView(rootView: NativeSettingsView(workspace: workspace, search: query) { [weak self] saved in
+            self?.showSaveFeedback(saved)
+        })
         let topLine = NSBox()
         topLine.boxType = .separator
         let bottomLine = NSBox()
@@ -89,9 +101,10 @@ final class NativeSettingsPanel: NSPanel, NSSearchFieldDelegate {
         setContentSize(size)
         initialFirstResponder = search
         makeFirstResponder(search)
-        preferenceChanges = workspace.$preferences.sink { [weak self] preferences in
-            self?.updateLanguage(preferences.general ?? NativeGeneralOptions())
-        }
+        preferenceChanges = workspace.$preferences
+            .map { $0.general ?? NativeGeneralOptions() }
+            .removeDuplicates { $0.language == $1.language }
+            .sink { [weak self] in self?.updateLanguage($0) }
     }
 
     private func updateLanguage(_ options: NativeGeneralOptions) {
@@ -99,8 +112,50 @@ final class NativeSettingsPanel: NSPanel, NSSearchFieldDelegate {
         heading.stringValue = title
         search.placeholderString = options.localized("查找设置分类")
         search.setAccessibilityLabel(search.placeholderString)
-        feedback.stringValue = options.localized("更改即时保存")
+        let saved = options.localized("设置已保存")
+        feedback.toolTip = saved
+        feedback.setAccessibilityLabel(saved)
         done.title = options.localized("完成")
+    }
+
+    private func showSaveFeedback(_ saved: Bool) {
+        nextFeedback?.cancel()
+        nextFeedback = nil
+        guard saved else {
+            feedback.isHidden = true
+            return
+        }
+        guard let writingIcon, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            showSaveConfirmation()
+            return
+        }
+
+        let duration = 0.35
+        if feedback.isHidden || feedback.image !== writingIcon {
+            feedback.image = writingIcon
+            feedback.contentTintColor = .secondaryLabelColor
+            feedback.alphaValue = 0.55
+            feedback.isHidden = false
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = duration
+                feedback.animator().alphaValue = 1
+            }
+        }
+
+        let confirm = DispatchWorkItem { [weak self] in self?.showSaveConfirmation() }
+        nextFeedback = confirm
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: confirm)
+    }
+
+    private func showSaveConfirmation() {
+        feedback.image = savedIcon
+        feedback.contentTintColor = .systemGreen
+        feedback.alphaValue = 1
+        feedback.isHidden = false
+
+        let clear = DispatchWorkItem { [weak self] in self?.feedback.isHidden = true }
+        nextFeedback = clear
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3, execute: clear)
     }
 
     func controlTextDidChange(_ obj: Notification) { query.text = search.stringValue }
@@ -138,16 +193,5 @@ final class NativeSettingsPanel: NSPanel, NSSearchFieldDelegate {
         // Text fields commit pending values when focus leaves the editor.
         guard makeFirstResponder(done) else { return }
         sheetParent?.endSheet(self, returnCode: .OK)
-    }
-}
-
-private struct SettingsContent: View {
-    @ObservedObject var workspace: NativeDesktopWorkspace
-    @ObservedObject var search: SettingsSearch
-    var body: some View {
-        let options = workspace.preferences.general ?? NativeGeneralOptions()
-        NativeSettingsView(workspace: workspace, search: search)
-            .environment(\.locale, options.locale)
-            .font(options.useDefaultFontSize ? .body : .system(size: CGFloat(options.customFontSize)))
     }
 }

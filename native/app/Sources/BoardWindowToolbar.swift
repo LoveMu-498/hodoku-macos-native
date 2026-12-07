@@ -152,7 +152,7 @@ final class BoardWindowToolbar: NSObject, NSToolbarDelegate, NSToolbarItemValida
             group.paletteLabel = group.label
             group.controlRepresentation = .automatic
             group.visibilityPriority = .high
-            group.selectedIndex = tools.firstIndex(of: board.tool) ?? 0
+            group.selectedIndex = tools.firstIndex(of: board.interactionTool) ?? 0
             for (item, label) in zip(group.subitems, labels) { item.toolTip = label }
             return group
         }
@@ -175,15 +175,52 @@ final class BoardWindowToolbar: NSObject, NSToolbarDelegate, NSToolbarItemValida
         case .play: symbol = "number.square"
         case .color: symbol = "paintpalette"
         case .ink: symbol = "pencil.tip"
-        case .chain: symbol = "link"
+        case .chain: return Self.freeChainImage(label: board.generalOptions.localized(tool.title))
         case .boxes: symbol = "viewfinder"
         }
         return NSImage(systemSymbolName: symbol, accessibilityDescription: board.generalOptions.localized(tool.title))
             ?? NSImage(named: NSImage.actionTemplateName)!
     }
 
+    private static func freeChainImage(label: String) -> NSImage {
+        let image = NSImage(size: NSSize(width: 20, height: 20), flipped: true) { _ in
+            NSColor.black.setStroke()
+            let nodes = [NSPoint(x: 3.6, y: 14.2), NSPoint(x: 9.6, y: 5.3), NSPoint(x: 16.4, y: 11.8)]
+            let radius: CGFloat = 2.1
+            let links = NSBezierPath()
+            links.lineWidth = 1.45
+            links.lineCapStyle = .round
+            for (index, pair) in zip(nodes, nodes.dropFirst()).enumerated() {
+                let (from, to) = pair
+                let length = hypot(to.x - from.x, to.y - from.y)
+                func point(at distance: CGFloat) -> NSPoint {
+                    NSPoint(x: from.x + (to.x - from.x) * distance / length,
+                            y: from.y + (to.y - from.y) * distance / length)
+                }
+                links.move(to: point(at: radius + 0.3))
+                if index == 1 {
+                    links.line(to: point(at: length / 2 - 1.2))
+                    links.move(to: point(at: length / 2 + 1.2))
+                }
+                links.line(to: point(at: length - radius - 0.3))
+            }
+            links.stroke()
+            for node in nodes {
+                let ring = NSBezierPath(ovalIn: NSRect(x: node.x - radius, y: node.y - radius,
+                                                      width: 2 * radius, height: 2 * radius))
+                ring.lineWidth = links.lineWidth
+                ring.stroke()
+            }
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = label
+        return image
+    }
+
     private var commandsAvailable: Bool {
         window?.attachedSheet == nil && !toolbar.customizationPaletteIsRunning
+            && !board.heldReturnPending
             && !workspace.commandDialogOpen && !workspace.opening && !workspace.generating && workspace.quitFailure == nil
     }
 
@@ -229,8 +266,9 @@ final class BoardWindowToolbar: NSObject, NSToolbarDelegate, NSToolbarItemValida
                 for (tool, subitem) in zip(BoardTool.allCases, group.subitems) {
                     let label = board.generalOptions.localized(tool.title)
                     if subitem.label != label { subitem.label = label; subitem.toolTip = label }
+                    subitem.isEnabled = boardAvailable && board.frozen == nil
                 }
-                if let active = BoardTool.allCases.firstIndex(of: board.tool), group.selectedIndex != active {
+                if let active = BoardTool.allCases.firstIndex(of: board.interactionTool), group.selectedIndex != active {
                     group.selectedIndex = active
                 }
             } else if item.itemIdentifier == Command.hint.identifier {
@@ -247,11 +285,13 @@ final class BoardWindowToolbar: NSObject, NSToolbarDelegate, NSToolbarItemValida
     }
 
     @objc private func invoke(_ item: NSToolbarItem) {
+        if board.heldReturnPending { board.indicateHeldReturn(); return }
         guard let command = Command(rawValue: item.itemIdentifier.rawValue), enabled(command) else { return }
         perform(command)
     }
 
     @objc private func chooseTool(_ group: NSToolbarItemGroup) {
+        if board.heldReturnPending { board.indicateHeldReturn(); synchronizeItems(); return }
         guard boardAvailable, board.frozen == nil, BoardTool.allCases.indices.contains(group.selectedIndex) else { return }
         board.chooseTool(BoardTool.allCases[group.selectedIndex])
     }

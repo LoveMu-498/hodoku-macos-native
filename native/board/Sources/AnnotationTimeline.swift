@@ -4,6 +4,7 @@ import Foundation
 enum AnnotationObject: Hashable {
     case mark(Int, Int)
     case box(Int, Int)
+    case alsMark(Int, Int)
     case chainNode([Int])
     case chainEdge([Int], [Int])
     case inkPath(InkStroke.Kind, Int, CGFloat, Int?, Int?, [CGFloat])
@@ -29,6 +30,11 @@ struct AnnotationTimeline {
         for mark in page.marks { values[.mark(mark.cell, mark.digit)] = [mark.swatch] }
         for (group, cells) in page.boxes.groups.enumerated() {
             for cell in cells { values[.box(group, cell)] = [group] }
+        }
+        if page.boxes.alsMarks.contains(where: { !$0.isEmpty }) {
+            for als in page.boxes.als(in: page.board) {
+                for digit in als.marks { values[.alsMark(als.group, digit)] = als.digits[digit] }
+            }
         }
         for ink in page.ink.strokes { values[.ink(ink)] = [ink.light == true ? 1 : 0] }
         for path in page.chains.paths {

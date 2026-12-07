@@ -6,7 +6,7 @@ import Foundation
 final class NativePreparedHints {
     private enum Request: Equatable {
         case ordinary
-        case scope(NativeHintMatchInput, firstOnly: Bool)
+        case scope(NativeHintMatchInput, firstOnly: Bool, allowingChainSegment: Bool = false)
     }
 
     private struct Key: Equatable {
@@ -78,8 +78,8 @@ final class NativePreparedHints {
 
     private func cached(_ key: Key) -> Value? {
         if let entry = entries.last(where: { $0.key == key }) { return entry.value }
-        if case .scope(let scope, firstOnly: true) = key.request {
-            let full = Key(board: key.board, config: key.config, request: .scope(scope, firstOnly: false))
+        if case .scope(let scope, firstOnly: true, let allowingChainSegment) = key.request {
+            let full = Key(board: key.board, config: key.config, request: .scope(scope, firstOnly: false, allowingChainSegment: allowingChainSegment))
             if case .steps(let steps)? = entries.last(where: { $0.key == full })?.value {
                 return .steps(Array(steps.prefix(1)))
             }
@@ -158,10 +158,12 @@ final class NativePreparedHints {
     }
 
     func steps(_ scope: NativeHintMatchInput, on board: NativeBoardSnapshot, config: NativeSolverConfig,
-               firstOnly: Bool, cancelled: () -> Bool) throws -> [NativeHintStep] {
-        let key = Key(board: board, config: config, request: .scope(scope, firstOnly: firstOnly))
+               firstOnly: Bool, allowingChainSegment: Bool = false, cancelled: () -> Bool) throws -> [NativeHintStep] {
+        let allowingChainSegment = allowingChainSegment && scope.kind == .chain
+        let key = Key(board: board, config: config, request: .scope(scope, firstOnly: firstOnly,
+                                                                   allowingChainSegment: allowingChainSegment))
         let value = try foreground(key, cancelled: cancelled) { stop in
-            .steps(try scope.steps(on: board, config: config, firstOnly: firstOnly, cancelled: stop))
+            .steps(try scope.steps(on: board, config: config, firstOnly: firstOnly, allowingChainSegment: allowingChainSegment, cancelled: stop))
         }
         guard case .steps(let steps) = value else { throw NativeHintError.engine }
         return steps

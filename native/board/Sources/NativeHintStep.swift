@@ -44,6 +44,11 @@ enum NativeHintTechnique: Hashable {
 }
 
 struct NativeHintStep: Equatable {
+    struct AuthoredChain: Equatable {
+        let conclusions: ChainConclusions
+        let verifiedBoard: NativeBoardSnapshot?
+    }
+
     let technique: NativeHintTechnique
     let house: Int?
     let digits: UInt16
@@ -52,10 +57,22 @@ struct NativeHintStep: Equatable {
     let placementDigit: UInt8
     let deletions: [UInt16]
     var logical: NativeLogicalStep? = nil
-    var authoredConclusions: ChainConclusions? = nil
+    var authoredChain: AuthoredChain? = nil
+    var authoredConclusions: ChainConclusions? { authoredChain?.conclusions }
     var inkConclusions: ChainConclusions? = nil
 
+    func hasBoardAuthority(on source: NativeBoardSnapshot) -> Bool {
+        technique != .userChain || authoredChain?.verifiedBoard == source
+    }
+
     func applying(to source: NativeBoardSnapshot) -> NativeBoardSnapshot? {
+        guard hasBoardAuthority(on: source) else { return nil }
+        return projectedBoard(from: source)
+    }
+
+    func canPreview(on source: NativeBoardSnapshot) -> Bool { projectedBoard(from: source) != nil }
+
+    private func projectedBoard(from source: NativeBoardSnapshot) -> NativeBoardSnapshot? {
         if let ink = inkConclusions { return InkReasoning.applying(ink, to: source) }
         if let proof = logical { return proof.applying(to: source) }
         guard deletions.count == 81, source.values.count == 81, source.fixed.count == 81,
@@ -140,6 +157,8 @@ struct NativeHintReference: Equatable {
     let cells: [Int]
     var digits: UInt16 = 0
     var removal = false
+    var diagram: BoardAnswerDiagram? = nil
+    var relation: NativeProofRelation? = nil
 
     static func cell(_ cell: Int, digits: UInt16 = 0, removal: Bool = false) -> Self {
         Self(label: "R\(cell / 9 + 1)C\(cell % 9 + 1)", cells: [cell], digits: digits, removal: removal)
@@ -172,8 +191,10 @@ struct NativeHintStage {
     let definition: Definition?
     let references: [NativeHintReference]
     let textLinks: [(NSRange, Int)]
+    let relationLinks: [(NSRange, Int)]
 
-    init(title: String, text: String, references source: [NativeHintReference], definition: Definition? = nil) {
+    init(title: String, text: String, references source: [NativeHintReference], definition: Definition? = nil,
+         relations: [NativeProofRelation] = [], context: [NativeProofRelation] = []) {
         self.title = title
         self.text = text
         self.definition = definition
@@ -219,8 +240,36 @@ struct NativeHintStage {
             end = NSMaxRange(occurrence.range)
         }
         finishRun()
+        // Keyboard navigation keeps the individual references. A pointer can
+        // preview the complete relation anywhere within its verified expression.
+        var relationHits = Set<NSRange>()
+        var expressions = [(NSRange, Int)]()
+        for relation in relations {
+            for (left, token, right) in relation.notations {
+                var offset = 0
+                let expression = left + token + right
+                while offset < body.length {
+                    let hit = body.range(of: expression, options: [], range: NSRange(location: offset, length: body.length - offset))
+                    guard hit.location != NSNotFound else { break }
+                    let sign = NSRange(location: hit.location + left.utf16.count, length: token.utf16.count)
+                    if relationHits.insert(sign).inserted {
+                        links.append((sign, refs.count))
+                        expressions.append((hit, refs.count))
+                        refs.append(relation.reference(label: expression, context: context))
+                    }
+                    offset = NSMaxRange(sign)
+                }
+            }
+        }
         references = refs
         textLinks = links
+        relationLinks = expressions
+    }
+
+    static func relations(_ title: String, _ relations: [NativeProofRelation], context: [NativeProofRelation] = [],
+                          introduction: String = "") -> Self {
+        .init(title: title, text: introduction + relations.map(\.text).joined(separator: "\n"),
+              references: relations.flatMap { [$0.from.reference, $0.to.reference] }, relations: relations, context: context)
     }
 }
 
@@ -277,12 +326,13 @@ struct NativeHintReading {
         }
     }
 
-    init(step: NativeHintStep, source: NativeBoardSnapshot, stages supplied: [NativeHintStage]? = nil) {
+    init(step: NativeHintStep, source: NativeBoardSnapshot, stages supplied: [NativeHintStage]? = nil,
+         chainAnchor: Set<Int> = []) {
         self.source = source
         self.step = step
         self.answerDiagram = BoardAnswerDiagram(step: step, board: source)
         if let stages = supplied, !stages.isEmpty { self.stages = stages; return }
-        if let proof = step.logical { self.stages = proof.stages(source); return }
+        if let proof = step.logical { self.stages = proof.stages(source, chainAnchor: chainAnchor); return }
         let cell = step.premises[0]
         let unit = step.house.map(NativeHintReference.house)
         let columnBand = step.house.map { (9..<18).contains($0) } ?? false

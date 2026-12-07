@@ -33,6 +33,12 @@ int32_t hodoku_analyze_chain_v2(const uint8_t *values, size_t value_count, const
     const uint16_t *atoms, size_t atom_count, const size_t *offsets, size_t offset_count,
     const uint8_t *edges, size_t edge_count, uint8_t closed,
     HodokuChainProof proof, void *context, HodokuChainResult *out, HodokuChainConclusions *batch);
+/* If non-null, invalid_edges points to edge_count bytes. A byte of 1 marks an
+   unproven authored relation. Structurally invalid chains return no edge marks. */
+int32_t hodoku_analyze_chain_v3(const uint8_t *values, size_t value_count, const uint16_t *masks, size_t mask_count,
+    const uint16_t *atoms, size_t atom_count, const size_t *offsets, size_t offset_count,
+    const uint8_t *edges, size_t edge_count, uint8_t closed,
+    HodokuChainProof proof, void *context, HodokuChainResult *out, HodokuChainConclusions *batch, uint8_t *invalid_edges);
 #ifdef __cplusplus
 }
 #endif

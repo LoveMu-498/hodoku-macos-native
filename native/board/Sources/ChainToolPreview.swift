@@ -2,12 +2,31 @@
 import Foundation
 
 extension ChainToolState {
-  /// 1 = weak, 2 = strong and weak, 3 = strong only (an independently established premise).
+  var hasPreviewTail: Bool {
+    guard let active else { return false }
+    return !paths[active].closed && !paths[active].nodes.isEmpty
+  }
+
+  func previewTail(on board: NativeBoardSnapshot) -> ChainToolNode? {
+    guard let active, !paths[active].closed, let tail = paths[active].nodes.last,
+          tail.atoms.allSatisfy({ InkLinkBasis.present($0, on: board) }) else { return nil }
+    return tail
+  }
+
+  /// 1 = weak, 2 = either strength or a selectable start, 3 = strong only.
   func previewRelations(
-    board: NativeBoardSnapshot, boxes: BoxToolState = .init(), ink: InkToolState = .init()
+    board: NativeBoardSnapshot, boxes: BoxToolState = .init(), ink: InkToolState = .init(),
+    recorded: [InkLinkRecord] = []
   ) -> [ChainToolNode: Int] {
-    guard let index = active, !paths[index].closed, let origin = paths[index].nodes.last else {
-      return [:]
+    let sets = boxes.als(in: board)
+    var markedALS: [[Int]: ChainToolALSOrigin] = [:]
+    for als in sets {
+      for digit in als.marks.sorted() {
+        if let atoms = als.digits[digit], markedALS[atoms] == nil { markedALS[atoms] = ChainToolALSOrigin(als) }
+      }
+    }
+    guard let index = active, let origin = previewTail(on: board) else {
+      return Dictionary(uniqueKeysWithValues: markedALS.map { (ChainToolNode(atoms: $0.key, color: 0, als: $0.value), 2) })
     }
     let path = paths[index]
     let source = Set(origin.atoms)
@@ -15,7 +34,6 @@ extension ChainToolState {
       board.values[atom / 10] == 0
         && board.candidates[atom / 10] & NativeBoardSnapshot.bit(UInt8(atom % 10)) != 0
     }
-    guard origin.atoms.allSatisfy(present) else { return [:] }
     var complete: [Set<Int>] = []
     var houses = Array(repeating: Set<Int>(), count: 243)
     var targets = Set<[Int]>()
@@ -31,58 +49,26 @@ extension ChainToolState {
     }
     complete.append(contentsOf: houses.filter { !$0.isEmpty })
     for p in paths { for n in p.nodes where n.atoms.count > 1 { targets.insert(n.atoms) } }
+    targets.formUnion(markedALS.keys)
     var independentStrong = Set<[Int]>()
     var independentWeak = Set<[Int]>()
-    for cells in boxes.groups {
-      let empty = cells.filter { board.values[$0] == 0 }
-      guard let first = empty.first, !empty.contains(where: { board.candidates[$0] == 0 }),
-        empty.allSatisfy({ $0 / 9 == first / 9 }) || empty.allSatisfy({ $0 % 9 == first % 9 })
-          || empty.allSatisfy({ $0 / 27 == first / 27 && $0 % 9 / 3 == first % 9 / 3 })
-      else { continue }
-      var digits: [Int: [Int]] = [:]
-      for cell in empty.sorted() {
-        for d in 1...9 where present(cell * 10 + d) { digits[d, default: []].append(cell * 10 + d) }
-      }
-      guard digits.count == empty.count + 1, digits.values.contains(origin.atoms) else { continue }
-      independentStrong.formUnion(digits.values.filter { $0 != origin.atoms })
-    }
-    var trueGroups: [(starts: Set<Int>, negatives: Set<Int>)] = []
-    for group in 0..<6 {
-      let marks = ink.strokes.filter {
-        $0.group == group && !$0.witness && ($0.kind == .circle || $0.kind == .cross)
-      }
-      func atom(_ s: InkStroke) -> Int { s.cell! * 10 + s.digit! }
-      let starts = marks.filter(\.start)
-      guard let first = starts.first,
-        starts.allSatisfy({ $0.kind == first.kind && present(atom($0)) })
-      else { continue }
-      let start = Set(starts.map(atom))
-      if first.kind == .circle {
-        let negatives = Set(
-          marks.filter { !$0.start && $0.kind == .cross && present(atom($0)) }.map(atom))
-        trueGroups.append((start, negatives))
-      }
-      if start == source {
-        for mark in marks where !mark.start && present(atom(mark)) {
-          if first.kind == .cross && mark.kind == .circle { independentStrong.insert([atom(mark)]) }
-          if first.kind == .circle && mark.kind == .cross { independentWeak.insert([atom(mark)]) }
-        }
-      } else if first.kind == .circle && source.isStrictSubset(of: start) {
-        independentStrong.insert(start.subtracting(source).sorted())
-      }
-    }
-    // Two other true branches whose negative conclusions cover every member
-    // of a third OR start cannot both be true (DoodleDerivedBasis.weakRelations).
-    for (i, baseline) in trueGroups.enumerated() {
-      for (j, left) in trueGroups.enumerated()
-      where i != j && left.starts == source && !left.negatives.isEmpty {
-        for (k, right) in trueGroups.enumerated()
-        where k != i && k != j && right.starts != source && !right.negatives.isEmpty {
-          if baseline.starts.isSubset(of: left.negatives.union(right.negatives)) {
-            independentWeak.insert(right.starts.sorted())
-          }
+    var strongALSTargets: [[Int]: ChainToolALSOrigin] = [:]
+    let frozen = origin.als?.resolve(on: board).map { [$0] } ?? []
+    for als in frozen + sets where als.digits.values.contains(origin.atoms) {
+      for atoms in als.digits.values where atoms != origin.atoms {
+        independentStrong.insert(atoms)
+        if strongALSTargets[atoms] == nil,
+           origin.als != nil || markedALS[origin.atoms] != nil || markedALS[atoms] != nil {
+          strongALSTargets[atoms] = ChainToolALSOrigin(als)
         }
       }
+    }
+    let inkLinks = InkLinkBasis.collect(in: ink, on: board, from: origin.atoms)
+      + recorded.filter { !$0.needsReview(on: board) }.map(\.basis)
+    for basis in inkLinks {
+      guard let target = basis.target(from: origin.atoms) else { continue }
+      if basis.strong { independentStrong.insert(target) }
+      else { independentWeak.insert(target) }
     }
     targets.formUnion(independentStrong)
     targets.formUnion(independentWeak)
@@ -122,11 +108,26 @@ extension ChainToolState {
         }
       }
       if weak || strong {
-        relations[ChainToolNode(atoms: atoms, color: origin.color)] = strong ? (weak ? 2 : 3) : 1
+        let als = (nextStrong ? strongALSTargets[atoms] : nil) ?? markedALS[atoms]
+        relations[ChainToolNode(atoms: atoms, color: origin.color, als: als)] = strong ? (weak ? 2 : 3) : 1
       }
     }
     return relations
   }
+  func selectablePreviewNodes(in relations: [ChainToolNode: Int], singlesOnly: Bool) -> [Int: [ChainToolNode]] {
+    var byCandidate: [Int: [ChainToolNode]] = [:]
+    let requested = nextStrong ? 3 : 1
+    let ordered = relations.keys.sorted { $0.atoms.lexicographicallyPrecedes($1.atoms) }
+    for node in ordered where relations[node] == 2 || relations[node] == requested {
+      if singlesOnly && node.atoms.count > 1 { continue }
+      for atom in node.atoms { byCandidate[atom, default: []].append(node) }
+    }
+    return byCandidate.mapValues { nodes in
+      let groups = nodes.filter { $0.atoms.count > 1 }
+      return groups.isEmpty ? nodes : groups
+    }
+  }
+
   func previewTargets(
     board: NativeBoardSnapshot, boxes: BoxToolState = .init(), ink: InkToolState = .init()
   ) -> [Int: Bool] {
@@ -141,7 +142,7 @@ extension ChainToolState {
 
 struct ChainToolSession {
   enum PreviewRejection {
-    case noTail, noRelation, wrongStrength(nextStrong: Bool), stale
+    case noTail, noRelation, wrongStrength(nextStrong: Bool), staleInk, stale
 
     var message: String {
       switch self {
@@ -149,13 +150,14 @@ struct ChainToolSession {
       case .noRelation: return "这个候选数与链尾没有可用的连接。"
       case .wrongStrength(true): return "这里只能接弱链。按空格切换。"
       case .wrongStrength(false): return "这里只能接强链。按空格切换。"
+      case .staleInk: return "盘面已恢复填数或候选，请重新验证这条涂鸦关系。"
       case .stale: return "这组候选已无法连接。请重新选择。"
       }
     }
   }
 
   var endpoint: Int?
-  private var deleting = false
+  private(set) var deleting = false
   private(set) var choices: [ChainToolNode] = []
   private var selectionGroup = 0
   private var selectionState: ChainToolState?
@@ -163,6 +165,46 @@ struct ChainToolSession {
   private var previewChoice = false
   private(set) var startingSegment = false
   private(set) var previewRejection: PreviewRejection?
+  private(set) var inkReview: [InkLinkRecord] = []
+  private(set) var reviewedTarget: ChainToolNode?
+  private(set) var directInkRecord: InkLinkRecord?
+
+  func isCurrentReview(_ record: InkLinkRecord, board: NativeBoardSnapshot, chains: ChainToolState) -> Bool {
+    inkReview.contains(record) && selectionBoard == board && selectionState == chains
+  }
+
+  private mutating func appendOrReviewInkLink(
+    _ target: ChainToolNode, group: Int, state: inout ChainToolState, board: NativeBoardSnapshot, boxes: BoxToolState,
+    ink: InkToolState, recorded: [InkLinkRecord], reviewUnconfirmed: Bool
+  ) -> Bool {
+    guard let active = state.active, let tail = state.paths[active].nodes.last else { return false }
+    func matches(_ basis: InkLinkBasis) -> Bool {
+      basis.strong == state.nextStrong && basis.target(from: tail.atoms) == target.atoms
+    }
+    let saved = recorded.filter { matches($0.basis) }
+    let confirmed = saved.first { !$0.needsReview(on: board) }
+    let fresh = reviewUnconfirmed ? InkLinkBasis.collect(in: ink, on: board, from: tail.atoms).filter(matches) : []
+    guard (tail.atoms + target.atoms).allSatisfy({ InkLinkBasis.present($0, on: board) }),
+          confirmed != nil || (reviewUnconfirmed && (!fresh.isEmpty || !saved.isEmpty)) else { return false }
+    let ordinary = state.previewRelations(board: board, boxes: boxes)
+    if ordinary.contains(where: { $0.key.atoms == target.atoms && ($0.value == 2 || $0.value == (state.nextStrong ? 3 : 1)) }) {
+      return false
+    }
+    if let current = confirmed {
+      state.append(target, group: group, inkOrigin: .init(recordID: current.id, confirmedBoard: board))
+      directInkRecord = current
+      return true
+    }
+    inkReview = fresh.filter { basis in !saved.contains { $0.basis == basis && $0.board == board } }
+      .map { InkLinkRecord(basis: $0, board: board, reusable: false, archive: InkLinkRecord.archivedStrokes(for: $0, in: ink)) } + saved
+    guard !inkReview.isEmpty else { return false }
+    choices = []
+    previewChoice = false
+    reviewedTarget = target
+    selectionBoard = board
+    selectionState = state
+    return true
+  }
 
   mutating func reset() { self = Self() }
   mutating func cancelPreviewChoice() {
@@ -171,37 +213,49 @@ struct ChainToolSession {
 
   mutating func choose(
     _ n: ChainToolNode, board: NativeBoardSnapshot, state: inout ChainToolState,
-    preview: Bool = false, boxes: BoxToolState = .init(), ink: InkToolState = .init()
+    preview: Bool = false, boxes: BoxToolState = .init(), ink: InkToolState = .init(),
+    recorded: [InkLinkRecord] = [], reviewInk: Bool = false
   ) {
     var rejection: PreviewRejection?
     defer {
-      reset()
+      let linked = directInkRecord
+      if inkReview.isEmpty { reset() }
+      directInkRecord = linked
       previewRejection = rejection
     }
+    directInkRecord = nil
     guard choices.contains(n), selectionState == state, selectionBoard == board else {
       if previewChoice { rejection = .stale }
       return
     }
     if previewChoice {
-      guard preview, let relation = state.previewRelations(board: board, boxes: boxes, ink: ink)[n],
+      guard preview, let relation = state.previewRelations(board: board, boxes: boxes, ink: ink, recorded: recorded)[n],
         relation == 2 || relation == (state.nextStrong ? 3 : 1)
       else {
         rejection = .stale
         return
       }
     }
-    if startingSegment { state.startSegment(at: n) } else { state.append(n, group: selectionGroup) }
+    if startingSegment {
+      var node = n
+      node.color = selectionGroup
+      state.startSegment(at: node)
+    } else if !reviewInk || !appendOrReviewInkLink(n, group: selectionGroup, state: &state, board: board,
+                                                 boxes: boxes, ink: ink, recorded: recorded, reviewUnconfirmed: previewChoice) {
+      state.append(n, group: selectionGroup)
+    }
   }
   mutating func click(
     _ p: BoardPress, twice: Bool, preciseEligible: Bool, palette: Int, deleteGroup: Int?,
     preview: Bool, board: NativeBoardSnapshot, state: inout ChainToolState,
-    boxes: BoxToolState = .init(), ink: InkToolState = .init()
+    boxes: BoxToolState = .init(), ink: InkToolState = .init(),
+    recorded: [InkLinkRecord] = [], reviewInk: Bool = false
   ) {
     let atom = p.cell.flatMap { c in p.digit.map { c * 10 + $0 } }
     let erase = p.erases
     previewRejection = nil
     if preview && p.button != .left { return }
-    let startsNewSegment = !preview && p.startsChainSegment
+    let startsNewSegment = preview ? state.previewTail(on: board) == nil : p.startsChainSegment
     if let first = endpoint, !startsNewSegment {
       let wasDeleting = deleting
       reset()
@@ -239,24 +293,35 @@ struct ChainToolSession {
     }
     let single = ChainToolNode(atoms: [a], color: palette)
     if preview {
-      guard let active = state.active, !state.paths[active].closed else {
-        previewRejection = .noTail
+      let relations = state.previewRelations(board: board, boxes: boxes, ink: ink, recorded: recorded)
+      let singlesOnly = p.modifiers.contains(.command)
+      let eligible = state.selectablePreviewNodes(in: relations, singlesOnly: singlesOnly)[a] ?? []
+      if startsNewSegment, eligible.isEmpty, InkLinkBasis.present(a, on: board) {
+        state.startSegment(at: single)
         return
       }
-      let relations = state.previewRelations(board: board, boxes: boxes, ink: ink)
-      let matching = relations.filter { $0.key.atoms.contains(a) }
-      let grouped = matching.filter { $0.key.atoms.count > 1 }
-      let targets = !p.modifiers.contains(.command) && !grouped.isEmpty
-        ? grouped : matching.filter { $0.key.atoms.count == 1 }
-      let eligible = targets.filter { $0.value == 2 || $0.value == (state.nextStrong ? 3 : 1) }.keys.sorted {
-        $0.atoms.lexicographicallyPrecedes($1.atoms)
-      }
       guard let target = eligible.first else {
-        previewRejection = targets.isEmpty ? .noRelation : .wrongStrength(nextStrong: state.nextStrong)
+        let wrongStrength = relations.keys.contains { $0.atoms.contains(a) && (!singlesOnly || $0.atoms.count == 1) }
+        if startsNewSegment { previewRejection = .noTail }
+        else if wrongStrength { previewRejection = .wrongStrength(nextStrong: state.nextStrong) }
+        else if let tail = state.active.flatMap({ state.paths[$0].nodes.last }),
+                recorded.contains(where: {
+                  guard let target = $0.basis.target(from: tail.atoms) else { return false }
+                  return target.contains(a) && (!singlesOnly || target.count == 1) && $0.needsReview(on: board)
+                }) { previewRejection = .staleInk }
+        else { previewRejection = .noRelation }
         return
       }
       if eligible.count > 1 { choices = eligible }
-      else { state.append(target.atoms.count == 1 ? single : target, group: palette) }
+      else {
+        var node = target
+        node.color = palette
+        if startsNewSegment { state.startSegment(at: node) }
+        else if !reviewInk || !appendOrReviewInkLink(node, group: palette, state: &state, board: board, boxes: boxes,
+                                                    ink: ink, recorded: recorded, reviewUnconfirmed: true) {
+          state.append(node, group: palette)
+        }
+      }
     } else if p.modifiers.contains(.shift) {
       if twice {
         state.finish()
@@ -271,7 +336,11 @@ struct ChainToolSession {
       } else if startsNewSegment {
         state.startSegment(at: groups.first ?? single)
       } else {
-        state.append(groups.first ?? single, group: palette)
+        let target = groups.first ?? single
+        if !reviewInk || !appendOrReviewInkLink(target, group: palette, state: &state, board: board,
+                                               boxes: boxes, ink: ink, recorded: recorded, reviewUnconfirmed: false) {
+          state.append(target, group: palette)
+        }
       }
     }
     if !choices.isEmpty {

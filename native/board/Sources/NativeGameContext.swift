@@ -16,6 +16,7 @@ struct NativeGameContext: Codable, Equatable {
     var legacy: LegacySessionContext?
     var puzzleArchive: NativePuzzleArchive?
     var savePoints: [NativeGameSavePoint]?
+    var inkLinkRecords: [InkLinkRecord]?
 }
 
 /// History completion belongs to the work session. Undoing a solved board can create a new replay.
