@@ -6,6 +6,13 @@
 
 `2.4.0 Beta 1` 为公开预览版，采用 ad-hoc 签名，未经 Apple 公证。
 
+<!-- capture-readme-demo -->
+## 显性单数提示演示
+
+[![演示视频封面](docs/media/hodoku-native-hints-preview.png)](https://github.com/user-attachments/assets/550892c0-fab2-484d-8f83-d267a54bca01)
+
+[观看演示](https://github.com/user-attachments/assets/550892c0-fab2-484d-8f83-d267a54bca01) · 用公开题盘展示原生提示：先给观察范围，再展开显性单数的完整理由，并在棋盘标出 R5C5 的候选 5。本地隔离构建，仅演示提示，不写入正式棋盘。
+
 ## 看懂下一步
 
 ![示例题的中心格 R5C5 只剩候选 5。图中高亮它所在的行、列和九宫格。](assets/readme/naked-single.svg)
